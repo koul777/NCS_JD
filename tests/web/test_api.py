@@ -1,12 +1,15 @@
 from __future__ import annotations
 
+import asyncio
 import base64
 import json
+import time
 from datetime import datetime
 from pathlib import Path
 from typing import Any
 from uuid import UUID
 
+import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
@@ -45,7 +48,7 @@ from ncs_jd.application.template_mapping import (
     TemplateMappingResult,
 )
 from ncs_jd.domain.job_profile import ClassificationPath, IncludedUnit, JobProfile
-from ncs_jd.web.api import create_api_router
+from ncs_jd.web.api import _stream_agent_draft, create_api_router
 
 
 FIXTURE_PATH = Path(__file__).parents[1] / "fixtures" / "job_profile_v1.json"
@@ -775,6 +778,25 @@ def test_agent_export_rejects_a_duplicated_label() -> None:
     assert renderer.field_calls == []
 
 
+@pytest.mark.parametrize(
+    ("fields", "message"),
+    [
+        ([{"label": "직무수행내용", "value": "가" * 80_001}], "입력 확인: 항목 내용 80000자까지 쓸 수 있습니다."),
+        ([{"label": f"항목 {i}", "value": ""} for i in range(45)], "입력 확인: 항목 44건까지 보낼 수 있습니다. 지금 45건입니다."),
+    ],
+)
+def test_agent_export_says_which_limit_was_passed(fields: list[dict[str, str]], message: str) -> None:
+    client, _, _, renderer = _client()
+
+    response = client.post(
+        "/api/agent-draft/export/hwpx", json={"job_title": "통신설비 운영", "fields": fields}
+    )
+
+    assert response.status_code == 422
+    assert response.json()["error"]["message"] == message
+    assert renderer.field_calls == []
+
+
 def test_agent_export_reports_a_renderer_failure_safely() -> None:
     renderer = FakeRenderer()
     renderer.error = InvalidHwpxError("bad container")
@@ -1137,3 +1159,169 @@ def test_structured_boundary_errors_are_safe_and_do_not_echo_payload_or_stderr()
     assert exported.status_code == 503
     assert exported.json()["error"]["code"] == "bridge_process_error"
     assert secret not in exported.text
+
+
+def _two_role_workflow() -> FakeWorkflow:
+    def item(field: str, text: str) -> ExtractedAnnouncementItem:
+        return ExtractedAnnouncementItem(
+            field=field,  # type: ignore[arg-type]
+            text=text,
+            source_locator=SourceLocator(block_id="block-0001", block_index=0, page_number=1),
+            extraction_method="table_cell",
+            confidence=0.9,
+        )
+
+    def role(title: str, duties: tuple[str, ...]) -> RoleCandidate:
+        return RoleCandidate(
+            candidate_id=title,
+            role_title=item("role_title", title),
+            duties=tuple(item("duty", duty) for duty in duties),
+        )
+
+    class TwoRoles(FakeWorkflow):
+        async def parse_announcement(self, source_name: str, content: bytes) -> AnnouncementExtraction:
+            return AnnouncementExtraction(
+                source_name=source_name,
+                role_candidates=(role("회계", ("결산 업무", "예산 집행")), role("인사", ("채용 운영",))),
+                review_flags=(),
+            )
+
+    return TwoRoles()
+
+
+def _generate(client: TestClient, job_title: str) -> Any:
+    return client.post(
+        "/api/generate-job-description",
+        data={
+            "document_id": str(DOCUMENT_ID),
+            "created_at": CREATED_AT,
+            "provider": "off",
+            "job_title": job_title,
+        },
+        files={"announcement": ("a.pdf", b"x", "application/pdf")},
+    )
+
+
+@pytest.mark.parametrize(
+    ("typed", "duties"),
+    [
+        ("인사", ("채용 운영",)),
+        ("인 사 담당자", ("채용 운영",)),
+        # 두 직무가 모두 걸리거나 하나도 걸리지 않으면 원래 규칙(업무가 많은 직무)을 따른다.
+        ("회계·인사", ("결산 업무", "예산 집행")),
+        ("행정지원 담당자", ("결산 업무", "예산 집행")),
+    ],
+)
+def test_typed_job_title_selects_the_matching_role(typed: str, duties: tuple[str, ...]) -> None:
+    workflow = _two_role_workflow()
+    client, *_ = _client(workflow=workflow, source=AutomaticSource())
+
+    assert _generate(client, typed).status_code == 200
+    request = workflow.draft_calls[0]
+    assert request.organization_input.responsibilities == duties
+    assert request.organization_job_title == typed
+
+
+def test_a_slash_in_the_job_title_stays_in_the_file_name() -> None:
+    renderer = FakeRenderer()
+    client, *_ = _client(source=AutomaticSource(), renderer=renderer)
+
+    assert _generate(client, "시설/전기 관리").status_code == 200
+    exported = client.post(
+        "/api/agent-draft/export/hwpx",
+        json={"job_title": "총무\\회계 담당", "fields": [{"label": "채용분야", "value": "총무"}]},
+    )
+
+    assert exported.status_code == 200
+    assert renderer.calls[0][1] == "NCS_직무기술서_시설_전기 관리.hwpx"
+    assert renderer.field_calls[0][1] == "총무\\회계 담당"
+    assert renderer.field_calls[0][2] == "NCS_직무설명자료_총무_회계 담당.hwpx"
+
+
+@pytest.mark.parametrize(("count", "status"), [(44, 200), (45, 422)])
+def test_agent_export_accepts_a_full_form_plus_the_classification_cells(count: int, status: int) -> None:
+    client, *_ = _client()
+
+    response = client.post(
+        "/api/agent-draft/export/hwpx",
+        json={
+            "job_title": "회계",
+            "fields": [{"label": f"항목{index}", "value": "값"} for index in range(count)],
+        },
+    )
+
+    assert response.status_code == status
+
+
+def test_oversized_form_is_refused_with_its_own_message() -> None:
+    client, *_ = _client(template_inspector=FakeTemplateInspector(), max_template_bytes=3)
+
+    response = client.post("/api/template/schema", files={"template": ("a.hwpx", b"1234")})
+
+    assert response.status_code == 413
+    assert response.json()["error"]["code"] == "template_too_large"
+    assert "양식" in response.json()["error"]["message"]
+
+
+@pytest.mark.parametrize(
+    ("body", "expected"),
+    [
+        ({"job_title": "회계", "duties": [f"업무 {index}" for index in range(41)]}, ("직무수행내역", "40", "41")),
+        ({"job_title": "", "duties": ["업무"]}, ("직무명", "비어")),
+        ({"duties": ["업무"]}, ("직무명", "비어")),
+        (
+            {"job_title": "회계", "duties": ["업무"], "organization_context": "비밀" * 501},
+            ("기관 맥락", "1000"),
+        ),
+        ({"job_title": "회계", "duties": ["업무"], "provider": "gemini"}, ("실행 방식", "올바르지")),
+        ({"job_title": "회계", "duties": ["업무"], "unknown": 1}, ("새로고침",)),
+    ],
+)
+def test_wrong_input_is_explained_in_the_shared_error_shape(
+    body: dict[str, Any], expected: tuple[str, ...]
+) -> None:
+    client, *_ = _client(agent_runners={"claude": FakeAgentRunner()})
+
+    response = client.post("/api/agent-draft", json=body)
+
+    assert response.status_code == 422
+    assert response.json()["error"]["code"] == "invalid_request"
+    message = response.json()["error"]["message"]
+    assert all(part in message for part in expected), message
+    # The rejected input itself is never repeated back.
+    assert "비밀" not in response.text
+
+
+def test_missing_file_and_broken_json_share_the_same_error_shape() -> None:
+    client, *_ = _client(template_inspector=FakeTemplateInspector())
+
+    missing = client.post("/api/extract")
+    broken = client.post("/api/agent-draft", content=b"abc", headers={"Content-Type": "application/json"})
+
+    assert missing.status_code == 422 and "공고문 파일" in missing.json()["error"]["message"]
+    assert broken.status_code == 422 and "새로고침" in broken.json()["error"]["message"]
+
+
+class LongAgentRunner:
+    steps = 0
+
+    def run_draft(self, request: Any, on_progress: Any) -> Any:
+        del request
+        for step in range(1, 101):
+            on_progress(AgentProgress("tool_call", step, "NCS 검색"))
+            self.steps = step
+            time.sleep(0.01)
+        raise AssertionError("받을 사람이 없는 탐색이 끝까지 실행됨")
+
+
+def test_leaving_the_page_ends_the_agent_run() -> None:
+    runner = LongAgentRunner()
+
+    async def leave_after_the_first_step() -> dict[str, Any]:
+        stream = _stream_agent_draft(runner, None)  # type: ignore[arg-type]
+        first = json.loads(await anext(stream))
+        await stream.aclose()
+        return first
+
+    assert asyncio.run(leave_after_the_first_step())["event"] == "progress"
+    assert runner.steps < 100

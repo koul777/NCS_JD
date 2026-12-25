@@ -14,6 +14,9 @@
   // an untouched picker is allowed to settle on a default by itself.
   let pickedByHand = false;
   let everChecked = false;
+  // While the local-only path is chosen the controls stay dead, even if a status
+  // check that was already running lands in the meantime.
+  const isIdle = () => panel.classList.contains("is-idle");
 
   const setFeedback = (message, isError = false) => {
     if (!feedback) return;
@@ -81,10 +84,10 @@
     if (detailNode) detailNode.textContent = view.detail;
     if (loginButton) {
       loginButton.textContent = view.button;
-      loginButton.disabled = view.disabled;
+      loginButton.disabled = view.disabled || isIdle();
     }
     if (engineInput) {
-      engineInput.disabled = !view.selectable;
+      engineInput.disabled = !view.selectable || isIdle();
       // A provider that just logged out must not stay silently selected and
       // then fail at submit time.
       if (!view.selectable && engineInput.checked) {
@@ -109,10 +112,16 @@
   const schedulePoll = (statuses) => {
     if (pollTimer) clearTimeout(pollTimer);
     pollTimer = null;
-    if (statuses.some((status) => status.login_in_progress)) {
-      pollTimer = setTimeout(() => void refreshStatuses(true), 2000);
+    // Choosing the local-only path ends the wait; coming back checks again.
+    if (!isIdle() && statuses.some((status) => status.login_in_progress)) {
+      pollTimer = setTimeout(() => { if (!isIdle()) void refreshStatuses(true); }, 2000);
     }
   };
+
+  // Browsers report a stopped local program in English ("Failed to fetch").
+  const failureText = (error, fallback) => (/[가-힣]/.test(error?.message || "")
+    ? error.message
+    : `${fallback} NCS JD 프로그램이 켜져 있는지 확인하고 '상태 새로고침'을 눌러 주세요.`);
 
   const refreshStatuses = (quiet = false) => {
     if (refreshInFlight) return refreshInFlight;
@@ -132,9 +141,9 @@
         schedulePoll(statuses);
         if (!quiet) setFeedback("로그인 상태를 확인했습니다.");
       } catch (error) {
-        setFeedback(error.message || "로그인 상태를 확인하지 못했습니다.", true);
+        setFeedback(failureText(error, "로그인 상태를 확인하지 못했습니다."), true);
       } finally {
-        if (refreshButton) refreshButton.disabled = false;
+        if (refreshButton) refreshButton.disabled = isIdle();
         refreshInFlight = null;
       }
     })();
@@ -167,7 +176,7 @@
         pickedByHand = false;
         await refreshStatuses(true);
       } catch (error) {
-        setFeedback(error.message || `${providerNames[provider]} 로그인을 시작하지 못했습니다.`, true);
+        setFeedback(failureText(error, `${providerNames[provider]} 로그인을 시작하지 못했습니다.`), true);
         await refreshStatuses(true);
       }
     });
@@ -183,5 +192,11 @@
   // had picked anything.
   panel.addEventListener("ncs-jd:engine-picker-shown", () => {
     if (!everChecked) void refreshStatuses();
+    else {
+      // Coming back from the local-only path cleared the choice, so the picker
+      // starts over instead of staying disabled.
+      pickedByHand = false;
+      void refreshStatuses(true);
+    }
   });
 })();

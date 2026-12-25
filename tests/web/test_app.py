@@ -253,3 +253,49 @@ def test_kordoc_self_check_codes(return_code: int, expected: KordocReadiness) ->
 def test_factory_rejects_partially_injected_backends() -> None:
     with pytest.raises(ValueError):
         create_app(workflow=object())  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize(
+    ("method", "path", "headers", "status"),
+    [
+        ("POST", "/api/generate-job-description", {"Origin": "https://evil.example"}, 403),
+        ("POST", "/api/generate-job-description", {"Origin": "null"}, 403),
+        ("GET", "/", {"Host": "evil.example:8000"}, 403),
+        ("POST", "/api/agent-draft", {"Host": "127.0.0.1.evil.example", "Origin": "http://127.0.0.1.evil.example"}, 403),
+        ("POST", "/api/generate-job-description", {"Host": "127.0.0.1:8000", "Origin": "http://127.0.0.1:8000"}, 422),
+        ("GET", "/health", {"Host": "localhost:8000"}, 200),
+        ("GET", "/health", {"Host": "[::1]:8000"}, 200),
+        ("GET", "/health", {"Host": "192.168.0.10:8000", "Origin": "http://192.168.0.10:8000"}, 200),
+    ],
+)
+def test_only_the_program_page_can_use_the_program(
+    method: str, path: str, headers: dict[str, str], status: int
+) -> None:
+    response = _client(connected=True).request(method, path, headers=headers)
+
+    assert response.status_code == status
+    if status == 403:
+        assert response.json()["error"]["code"] == "own_page_only"
+        assert "http://127.0.0.1:" in response.json()["error"]["message"]
+
+
+def test_paper_carries_only_the_finished_draft_and_its_disclaimer() -> None:
+    """화면의 실행 방식 카드와 입력 칸이 인쇄물 첫 쪽에 섞이지 않아야 함."""
+
+    client = _client(connected=True)
+    rules = client.get("/static/styles.css").text.partition("@media print")[2].partition("\n}")[0]
+    hidden = rules.partition("display: none !important")[0]
+    assert "main > :not(.agent-result):not(.notice)" in hidden
+    body = client.get("/").text.partition("<main>")[2].partition("</main>")[0]
+    assert body.count('class="agent-result"') == 1 and body.count('class="notice"') == 1
+    # 한 쪽보다 긴 항목이 통째로 다음 쪽으로 밀리면 앞쪽이 비게 됨.
+    assert ".agent-field { break-inside: avoid; }" not in rules
+    assert ".agent-field h3 { break-after: avoid; }" in rules
+
+
+def test_form_note_appears_only_when_a_cli_matches_form_labels() -> None:
+    dependency = object()
+    backends = {"workflow": dependency, "ncs_source": dependency, "renderer": dependency}
+    with_mapper = TestClient(create_app(**backends, cli_template_mapper=dependency)).get("/").text  # type: ignore[arg-type]
+    without = TestClient(create_app(**backends)).get("/").text  # type: ignore[arg-type]
+    assert "data-form-ai-note" in with_mapper and "data-form-ai-note" not in without

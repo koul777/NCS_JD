@@ -2,17 +2,20 @@
 
 from __future__ import annotations
 
+import ipaddress
 import os
 import subprocess
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Sequence
+from urllib.parse import urlsplit
 
 from fastapi import FastAPI, Request, Response
-from fastapi.responses import HTMLResponse
+from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
+from starlette.datastructures import Headers
 
 from ncs_jd import __version__
 from ncs_jd.application.template_mapping import TemplateInspectorPort
@@ -104,6 +107,49 @@ def _check_kordoc_readiness(
     if result.returncode != 0:
         return KordocReadiness(False, "kordoc_self_check_failed")
     return KordocReadiness(True)
+
+
+class _OwnPageOnly:
+    """Refuse calls that another website makes through the person's browser.
+
+    A page elsewhere can post a form to this address, or point its own domain at
+    it.  Either would run the person's AI subscription without them asking.
+    Addresses and undotted names stay allowed because no outside site can own one.
+    """
+
+    def __init__(self, app: Any) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
+        if scope["type"] == "http":
+            headers = Headers(scope=scope)
+            host = headers.get("host", "")
+            origin = headers.get("origin")
+            foreign = origin is not None and urlsplit(origin).netloc != host
+            if _is_outside_name(host) or (foreign and scope["method"] not in {"GET", "HEAD"}):
+                port = (scope.get("server") or (DEFAULT_HOST, DEFAULT_PORT))[1]
+                refusal = JSONResponse(
+                    {
+                        "error": {
+                            "code": "own_page_only",
+                            "message": "NCS JD 화면에서 보낸 요청이 아니어서 처리하지 않았습니다. "
+                            f"주소창에 http://{DEFAULT_HOST}:{port} 을 넣어 다시 열어 주세요.",
+                        }
+                    },
+                    status_code=403,
+                )
+                await refusal(scope, receive, send)
+                return
+        await self.app(scope, receive, send)
+
+
+def _is_outside_name(host: str) -> bool:
+    try:
+        name = urlsplit(f"//{host}").hostname or ""
+        ipaddress.ip_address(name)
+    except ValueError:
+        return "." in host
+    return False
 
 
 def _resolve_case_library_path(path: str | Path | None) -> Path:
@@ -234,6 +280,7 @@ def create_app(
         redoc_url=None,
         openapi_url=None,
     )
+    app.add_middleware(_OwnPageOnly)
     app.state.bind_host = DEFAULT_HOST
     app.state.bind_port = DEFAULT_PORT
     app.state.backend_connected = backend_connected
@@ -269,7 +316,10 @@ def create_app(
         return templates.TemplateResponse(
             request=request,
             name="index.html",
-            context={"ui_contract": _ui_contract(backend_connected=backend_connected, providers=advertised_providers)},
+            context={
+                "ui_contract": _ui_contract(backend_connected=backend_connected, providers=advertised_providers),
+                "form_labels_use_ai": backend_connected and cli_template_mapper is not None,
+            },
         )
 
     @app.get("/health", tags=["system"])

@@ -106,9 +106,13 @@
           <strong>NCS 직무기술서 양식</strong>
           <small>기관 양식 PDF · HWP · HWPX</small>
           <span class="file-name" data-file-name="template">없으면 표준 양식 사용</span>
+          <button type="button" class="file-clear" data-template-clear hidden>양식 빼기</button>
           <input id="template-file" name="template" type="file" accept=".pdf,.hwp,.hwpx">
         </label>
       </div>
+      {% if form_labels_use_ai %}
+      <p class="upload-note" data-form-ai-note hidden>'로컬 전용'을 골라도 Claude에 로그인된 PC에서는 이 양식의 항목 이름과 칸에 적힌 글(칸마다 300자까지)이 Claude로 갑니다. 항목 이름을 맞추는 데 쓰고 공고문은 보내지 않습니다. 이름이나 연락처가 적힌 양식이면 지운 뒤에 올려 주세요.</p>
+      {% endif %}
 
       <section class="text-input-card" aria-labelledby="text-input-title">
         <div>
@@ -152,7 +156,13 @@
         <span class="step-label">확인</span>
         <h2 id="review-title">공고에서 읽은 직무수행내역을 확인해 주세요</h2>
         <p>정밀 탐색은 몇 분 동안 NCS DB를 뒤집니다. 잘못 읽은 내용으로 시작하면 그 시간이 헛돌기 때문에, 시작 전에 한 번 확인합니다. 한 줄에 한 업무씩 적고, 필요 없는 줄은 지우세요.</p>
+        <p>시작하면 아래 내용과 올린 양식의 항목 이름, 칸에 적힌 글이 고른 AI를 운영하는 외부 회사의 서버로 갑니다. 이름, 전화번호, 전자우편이 있으면 먼저 지워 주세요.</p>
+        <ul class="review-flags" data-review-flags hidden></ul>
       </div>
+      <label data-review-roles hidden>
+        <span>공고에서 찾은 직무 <small data-review-role-count>0개</small></span>
+        <select data-review-role></select>
+      </label>
       <label>
         <span>직무명</span>
         <input type="text" data-review-title maxlength="200" placeholder="예: 통신·방송설비 운영 관리">
@@ -171,14 +181,19 @@
         <textarea data-review-preferences rows="3" spellcheck="false"></textarea>
       </label>
       <label>
+        <span>채용 사유 <small>(공고에 있을 때만 채워집니다)</small></span>
+        <textarea data-review-reasons rows="2" spellcheck="false"></textarea>
+      </label>
+      <label>
         <span>기관 맥락 <small>(업종 특화 능력단위 오선정을 막습니다)</small></span>
         <input type="text" data-review-context maxlength="1000"
                placeholder="예: 정부출연연구원. 병원·항공·선박 등 업종 특화 기관이 아님.">
       </label>
       <div class="review-schema" data-review-schema hidden>
-        <strong>이 양식의 항목으로 작성합니다</strong>
+        <strong data-review-schema-title>이 양식의 항목으로 작성합니다</strong>
         <p data-review-schema-note></p>
         <ul data-review-schema-labels></ul>
+        <button type="button" data-review-standard>표준 양식으로 바꾸기</button>
       </div>
       <div class="review-actions">
         <button type="button" data-review-cancel>취소</button>
@@ -195,8 +210,11 @@
         <span data-agent-elapsed>0초</span>
       </div>
       <div class="agent-bar" data-agent-bar role="progressbar" aria-label="NCS 근거 탐색 진행 중"><i></i></div>
-      <p class="agent-hint">단계 수는 미리 알 수 없습니다. Claude가 검색과 상세 조회를 반복하며 스스로 판단합니다.</p>
+      <p class="agent-hint">단계 수는 미리 알 수 없습니다. 고른 AI가 NCS 검색과 상세 조회를 되풀이하며 능력단위를 고릅니다.</p>
       <ol class="agent-log" data-agent-log></ol>
+      <div class="review-actions">
+        <button type="button" class="secondary-action" data-agent-stop hidden>탐색 중단</button>
+      </div>
     </section>
 
     <section class="agent-result" data-agent-result hidden aria-labelledby="agent-result-title">
@@ -206,6 +224,10 @@
         <p class="result-meta" data-agent-summary></p>
         <p>내용을 고칠 수 있습니다. 아래에 보이는 그대로 HWPX로 만들어집니다.</p>
       </div>
+      <p class="upload-note" data-agent-form-note hidden>
+        <span data-agent-form-text></span>
+        <button type="button" class="file-clear" data-agent-form-drop>표준 양식으로 바꾸기</button>
+      </p>
       <div data-agent-notes hidden>
         <h3>검토가 필요한 사항</h3>
         <ul data-agent-notes-list></ul>

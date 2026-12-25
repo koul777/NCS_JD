@@ -15,17 +15,20 @@ import asyncio
 import base64
 import binascii
 import json
-from collections.abc import AsyncIterator, Mapping, Sequence
+from collections.abc import AsyncIterator, Callable, Coroutine, Mapping, Sequence
 from dataclasses import asdict, is_dataclass, replace
 from pathlib import Path
 import re
+import threading
 from typing import Annotated, Any, Literal
 from urllib.parse import quote
 from uuid import UUID
 
-from fastapi import APIRouter, Body, File, Form, Header, Query, UploadFile
+from fastapi import APIRouter, Body, File, Form, Header, Query, Request, UploadFile
 from fastapi.encoders import jsonable_encoder
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, Response, StreamingResponse
+from fastapi.routing import APIRoute
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, ValidationError
 
 from ncs_jd.application.document_parser import (
@@ -37,6 +40,7 @@ from ncs_jd.application.document_parser import (
     NodeUnavailableError,
     UnsupportedDocumentError,
 )
+from ncs_jd.application.announcement_extraction import AnnouncementExtraction
 from ncs_jd.application.agent_drafting import (
     CLASSIFICATION_FIELD_LABELS,
     MAX_DOCUMENT_CHARS,
@@ -97,6 +101,70 @@ DEFAULT_MAX_TEMPLATE_BYTES = 25 * 1024 * 1024
 _UPLOAD_CHUNK_BYTES = 64 * 1024
 _CONTROL_CHARACTERS = re.compile(r"[\x00-\x1f\x7f]")
 LOCAL_ACTION_HEADER = "X-NCS-JD-Local-Action"
+# The stream adds the four classification cells to whatever the form asked for,
+# so a reviewed document can come back that much longer than the form itself.
+MAX_EXPORT_FIELDS = MAX_TEMPLATE_LABELS + len(CLASSIFICATION_FIELD_LABELS)
+_INPUT_NAMES = {
+    "announcement": "공고문 파일",
+    "announcement_text": "공고 내용",
+    "created_at": "작성 시각",
+    "document_id": "문서 번호",
+    "duties": "직무수행내역",
+    "fields": "항목",
+    "job_title": "직무명",
+    "limit": "검색 개수",
+    "organization_context": "기관 맥락",
+    "preferences": "우대사항",
+    "provider": "실행 방식",
+    "qualifications": "자격요건",
+    "query": "검색어",
+    "template": "양식 파일",
+    "template_labels": "양식 항목",
+    "value": "항목 내용",
+}
+
+
+def _validation_message(errors: Sequence[Mapping[str, Any]]) -> str:
+    """Say in Korean which input to fix, without echoing what was sent."""
+
+    for error in errors:
+        name = next(
+            (_INPUT_NAMES[part] for part in reversed(error.get("loc", ())) if part in _INPUT_NAMES),
+            None,
+        )
+        if name is None:
+            continue
+        kind, context = str(error.get("type", "")), error.get("ctx") or {}
+        if kind == "too_long":
+            return (
+                f"입력 확인: {name} {context.get('max_length')}건까지 보낼 수 있습니다. "
+                f"지금 {context.get('actual_length')}건입니다."
+            )
+        if kind == "string_too_long":
+            return f"입력 확인: {name} {context.get('max_length')}자까지 쓸 수 있습니다."
+        if kind in {"missing", "string_too_short", "too_short"}:
+            return f"입력 확인: {name} 칸이 비어 있습니다."
+        return f"입력 확인: {name} 값이 올바르지 않습니다."
+    return "요청 형식이 올바르지 않습니다. 화면을 새로고침한 뒤 다시 시도해 주세요."
+
+
+class _KoreanValidationRoute(APIRoute):
+    """Return request-shape errors in the same envelope as every other error.
+
+    The screen reads ``error.message`` only, so FastAPI's own ``detail`` list
+    reached people as a generic failure with no hint about what to fix.
+    """
+
+    def get_route_handler(self) -> Callable[[Request], Coroutine[Any, Any, Response]]:
+        handler = super().get_route_handler()
+
+        async def guarded(request: Request) -> Response:
+            try:
+                return await handler(request)
+            except RequestValidationError as exc:
+                return _safe_error(422, "invalid_request", _validation_message(exc.errors()))
+
+        return guarded
 
 
 def _normalize_example_label(label: str) -> str:
@@ -241,7 +309,7 @@ class AgentExportPayload(_ApiModel):
     """
 
     job_title: str = Field(min_length=1, max_length=200)
-    fields: list[AgentFieldPayload] = Field(min_length=1, max_length=MAX_TEMPLATE_LABELS)
+    fields: list[AgentFieldPayload] = Field(min_length=1, max_length=MAX_EXPORT_FIELDS)
     filename: str | None = Field(default=None, max_length=255)
     template: TemplateUploadPayload | None = None
 
@@ -291,7 +359,7 @@ def create_api_router(
         else 0
     )
 
-    router = APIRouter(prefix="/api", tags=["drafting"])
+    router = APIRouter(prefix="/api", tags=["drafting"], route_class=_KoreanValidationRoute)
 
     @router.post("/extract")
     async def extract_announcement(
@@ -386,7 +454,7 @@ def create_api_router(
 
         try:
             plan = await plan_automatic_scope(
-                extraction,
+                _extraction_for_title(extraction, job_title),
                 ncs_source,
                 job_title_override=job_title,
                 scope_selector=available_selectors.get(metadata.provider),
@@ -473,7 +541,7 @@ def create_api_router(
             rendered = await _render_in_thread(
                 renderer,
                 profile,
-                filename=f"NCS_직무기술서_{plan.title}.hwpx",
+                filename=f"NCS_직무기술서_{_filename_part(plan.title)}.hwpx",
                 template=hwpx_template,
             )
         except DocumentRenderError as exc:
@@ -659,8 +727,8 @@ def create_api_router(
                 too_large_code="template_too_large",
             )
             uploaded = HwpxTemplate(source_name=template.filename or "template", content=content)
-        except DocumentRenderTooLargeError as exc:
-            return _renderer_error_response(exc)
+        except DocumentTooLargeError as exc:
+            return _safe_error(413, exc.code, "업로드한 양식이 허용 크기를 초과했습니다.")
         except (ValueError, TypeError):
             return _safe_error(422, "invalid_template", "양식 파일이 유효하지 않습니다.")
 
@@ -695,7 +763,11 @@ def create_api_router(
         try:
             payload = AgentExportPayload.model_validate(raw_payload)
             template = _decode_template(payload.template, max_bytes=max_template_bytes)
-        except (ValidationError, ValueError, TypeError):
+        except ValidationError as exc:
+            return _safe_error(
+                422, "invalid_agent_export_request", _validation_message(exc.errors())
+            )
+        except (ValueError, TypeError):
             return _safe_error(
                 422,
                 "invalid_agent_export_request",
@@ -719,7 +791,8 @@ def create_api_router(
                 renderer.render_fields,
                 fields,
                 job_title=payload.job_title.strip(),
-                filename=payload.filename,
+                filename=payload.filename
+                or f"NCS_직무설명자료_{_filename_part(payload.job_title)}.hwpx",
                 template=template,
             )
         except DocumentRenderError as exc:
@@ -958,8 +1031,13 @@ async def _stream_agent_draft(
 
     loop = asyncio.get_running_loop()
     queue: asyncio.Queue[tuple[str, object]] = asyncio.Queue()
+    stopped = threading.Event()
 
     def on_progress(event: AgentProgress) -> None:
+        if stopped.is_set():
+            # Nobody reads the result any more.  The runner takes no stop signal,
+            # so refusing its next step is what ends the run and its usage.
+            raise AgentDraftError("agent_stopped", retryable=False)
         loop.call_soon_threadsafe(queue.put_nowait, ("progress", event))
 
     def work() -> None:
@@ -994,6 +1072,7 @@ async def _stream_agent_draft(
                 return
     finally:
         # A disconnected client must not leave the CLI subprocess unobserved.
+        stopped.set()
         if not task.done():
             await task
 
@@ -1211,6 +1290,43 @@ def _llm_error_status(code: str) -> int:
         "rewrite_output_too_large": 502,
         "invalid_rewrite_response": 502,
     }.get(code, 503)
+
+
+def _title_key(value: str) -> str:
+    return "".join(value.split()).casefold()
+
+
+def _extraction_for_title(
+    extraction: AnnouncementExtraction,
+    job_title: str | None,
+) -> AnnouncementExtraction:
+    """Keep only the role the typed job title names, when it names exactly one.
+
+    The planner picks the role with the most duties, so an announcement hiring
+    회계 and 인사 together produced a document titled 인사 with 회계 duties in it.
+    A title that names no role, or more than one, leaves the planner's rule as is.
+    """
+
+    key = _title_key(job_title or "")
+    named = [
+        (_title_key(role.role_title.text), role)
+        for role in extraction.role_candidates
+        if role.role_title is not None and role.duties
+    ]
+    matches = [role for title, role in named if title == key]
+    if not matches and len(key) > 1:
+        matches = [
+            role for title, role in named if len(title) > 1 and (title in key or key in title)
+        ]
+    if len(matches) != 1:
+        return extraction
+    return replace(extraction, role_candidates=(matches[0],))
+
+
+def _filename_part(title: str) -> str:
+    # A slash in a title such as 시설/전기 관리 would be read as a folder name
+    # further down and cut the front half off.
+    return re.sub(r"[\\/]", "_", title.strip())
 
 
 def _safe_attachment_filename(value: str) -> str:

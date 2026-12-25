@@ -87,18 +87,25 @@ main { width: min(940px, 92vw); margin: 0 auto; padding: 72px 0 54px; }
 }
 .review-head h2 { margin: 8px 0 6px; font-size: 19px; letter-spacing: -.02em; }
 .review-head p { margin: 0 0 6px; color: var(--muted); font-size: 14px; line-height: 1.6; }
+.review-flags { margin: 10px 0 0; padding-left: 18px; color: var(--red); font-size: 14px; line-height: 1.6; }
+.review-flags[hidden] { display: none; }
 .review label { display: block; margin-top: 18px; }
 .review label > span { display: block; margin-bottom: 7px; font-size: 14px; font-weight: 700; }
 .review label small { margin-left: 6px; color: var(--muted); font-weight: 500; }
-.review input[type="text"], .review textarea {
+.review label[hidden] { display: none; }
+.review input[type="text"], .review textarea, .review select {
   width: 100%; padding: 11px 13px; border: 1px solid var(--line);
   border-radius: 10px; background: var(--wash); color: var(--ink); resize: vertical;
 }
 .review textarea { line-height: 1.7; }
-.review input[type="text"]:focus, .review textarea:focus { outline: 2px solid var(--green); background: var(--paper); }
+.review input[type="text"]:focus, .review textarea:focus, .review select:focus { outline: 2px solid var(--green); background: var(--paper); }
 .review-schema { margin-top: 20px; padding: 14px 16px; border-radius: 12px; background: var(--green-soft); }
 .review-schema strong { font-size: 14px; }
 .review-schema p { margin: 6px 0 10px; color: var(--muted); font-size: 13px; line-height: 1.6; }
+.review-schema button {
+  margin-top: 12px; padding: 8px 12px; border: 1px solid var(--line); border-radius: 8px;
+  background: var(--paper); color: var(--ink); font-size: 13px;
+}
 .review-schema ul { display: flex; flex-wrap: wrap; gap: 6px; margin: 0; padding: 0; list-style: none; }
 .review-schema li {
   padding: 4px 10px; border-radius: 99px; background: var(--paper);
@@ -176,6 +183,8 @@ main { width: min(940px, 92vw); margin: 0 auto; padding: 72px 0 54px; }
 .upload-icon { margin: 22px 0 14px; color: var(--green); font-size: 30px; line-height: 1; }
 .upload-card strong { font-size: 20px; letter-spacing: -.025em; }
 .upload-card small { margin-top: 7px; color: var(--muted); }
+.file-clear { position: relative; z-index: 1; margin-top: 8px; padding: 5px 12px; border: 1px solid var(--line); border-radius: 99px; color: var(--ink); background: var(--paper); font-size: 12px; font-weight: 700; cursor: pointer; }
+.file-clear:hover { border-color: var(--green); color: var(--green); }
 .file-name { margin-top: auto; max-width: 100%; color: var(--green-dark); font-size: 13px; font-weight: 700; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
 .text-input-card { padding: 24px 28px; display: grid; gap: 16px; border: 1px solid var(--line); border-radius: 18px; background: var(--paper); }
@@ -220,6 +229,7 @@ main { width: min(940px, 92vw); margin: 0 auto; padding: 72px 0 54px; }
 .progress .is-done::after { background: var(--green); }
 @keyframes pulse { 50% { box-shadow: 0 0 0 6px rgba(23,100,61,.12); } }
 
+.upload-note { margin: 0; font-size: 13px; line-height: 1.6; color: var(--muted); }
 .status, .error { min-height: 0; margin: 0; font-size: 14px; }
 .status:not(:empty) { color: var(--green-dark); }
 .error:not(:empty) { padding: 13px 15px; border-radius: 10px; color: var(--red); background: #fff0ef; }
@@ -238,15 +248,17 @@ main { width: min(940px, 92vw); margin: 0 auto; padding: 72px 0 54px; }
 @media print {
   body { background: #fff; }
   main { max-width: none; padding: 0; }
-  .topbar, .cli-login, .intro, .restore-bar, .generator, .progress,
-  .review, .agent-progress, .result,
-  .review-actions, [data-agent-export-status] { display: none !important; }
+  /* Only the finished draft and its disclaimer belong on paper. */
+  .topbar, main > :not(.agent-result):not(.notice),
+  .review-actions, [data-agent-export-status], [data-agent-form-note] { display: none !important; }
   .agent-result { padding: 0; border: 0; border-radius: 0; box-shadow: none; }
   .agent-result[hidden] { display: none; }
   .agent-result .step-label, .agent-result .review-head p:last-child { display: none; }
   /* The draft-only disclaimer has to survive onto paper. */
   .notice { margin-top: 28px; text-align: left; }
-  .agent-field { break-inside: avoid; }
+  /* A field can be longer than a page, so it may split, but not right after its name. */
+  .agent-field h3 { break-after: avoid; }
+  .agent-field p { orphans: 3; widows: 3; }
   .agent-field textarea { display: none; }
   .agent-print-value { display: block; }
 }
