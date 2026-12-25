@@ -129,3 +129,28 @@ def test_draft_disclaimer_and_safe_exact_template_values_are_present() -> None:
     assert not any("ref-unit" in value for value in values.values())
     assert "0202020103_23v4" in values["비고/근거"]
     assert "검토용 초안(draft)" in values["비고/근거"]
+
+
+def test_agency_template_keeps_the_duties_written_in_the_posting() -> None:
+    payload = json.loads(FIXTURE_PATH.read_text(encoding="utf-8"))
+    payload["job_description"]["responsibilities"] = [
+        {"text": "공문서 접수와 발송", "origin": "organization_input"},
+        {"text": "회의록 작성", "origin": "organization_input"},
+    ]
+    values = job_profile_to_template_values(JobProfile.model_validate(payload))
+
+    lines = values["직무수행내용"].splitlines()
+    assert lines[:3] == ["○ (공고 업무, 조직 입력)", "· 공문서 접수와 발송", "· 회의록 작성"]
+    assert any("채용 계획 수립" in line for line in lines[3:])
+    assert "공고문에서 옮긴 조직 입력이며 NCS 근거가 아닙니다" in values["비고/근거"]
+
+
+def test_task_with_the_same_title_and_description_is_written_once() -> None:
+    payload = json.loads(FIXTURE_PATH.read_text(encoding="utf-8"))
+    task = payload["job_description"]["tasks"][0]
+    task["title"] = task["description"] = "회의 준비하기"
+    profile = JobProfile.model_validate(payload)
+
+    assert "회의 준비하기: 회의 준비하기" not in job_profile_to_markdown(profile)
+    assert "회의 준비하기" in job_profile_to_markdown(profile)
+    assert "회의 준비하기: " not in job_profile_to_template_values(profile)["직무수행내용"]

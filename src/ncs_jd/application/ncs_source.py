@@ -38,6 +38,12 @@ class NcsSourceContractError(NcsSourceError):
     code = "ncs_source_contract_error"
 
 
+class NcsSourceFormatError(NcsSourceContractError):
+    """Raised when the source answers with prose instead of the JSON this app needs."""
+
+    code = "ncs_source_text_only"
+
+
 class NcsSourceTimeoutError(NcsSourceError):
     """Raised after the bounded timeout retry has been exhausted."""
 
@@ -74,6 +80,8 @@ class ScopeCandidate:
     small_name: str | None = None
     sub_code: str | None = None
     sub_name: str | None = None
+    # Elements, criteria and KSA lines of this unit that the search matched.
+    matched_texts: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -178,6 +186,7 @@ __all__ = [
     "EvidenceUnit",
     "KsaKind",
     "NcsSourceContractError",
+    "NcsSourceFormatError",
     "NcsSourceError",
     "NcsSourcePort",
     "NcsSourceTimeoutError",

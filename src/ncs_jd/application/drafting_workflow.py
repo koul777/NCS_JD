@@ -15,6 +15,7 @@ from typing import Literal
 from uuid import UUID
 
 from ncs_jd.application.announcement_extraction import AnnouncementExtraction, extract_announcement
+from ncs_jd.application.bounded_calls import call_in_order
 from ncs_jd.application.document_parser import DocumentParserPort
 from ncs_jd.application.job_profile_assembler import (
     JobProfileAssembler,
@@ -192,12 +193,22 @@ class DraftingWorkflow:
             unit for unit in request.included_units if unit.unit_code not in excluded_codes
         )
 
-        diagnostics: list[UnitEvidenceDiagnostic] = []
-        bundles: list[UnitEvidenceBundle] = []
-        for unit in active_units:
+        async def load(unit: IncludedUnit) -> UnitEvidenceBundle | Exception:
             try:
                 bundle = await self._ncs_source.load_unit_evidence(unit.unit_code)
                 _validate_loaded_bundle(unit.unit_code, bundle)
+            except Exception as exc:  # Reported per unit below, in selection order.
+                return exc
+            return bundle
+
+        diagnostics: list[UnitEvidenceDiagnostic] = []
+        bundles: list[UnitEvidenceBundle] = []
+        loaded = await call_in_order(active_units, load)
+        for unit, outcome in zip(active_units, loaded, strict=True):
+            try:
+                if isinstance(outcome, Exception):
+                    raise outcome
+                bundle = outcome
             except NcsSourceError as exc:
                 diagnostics.append(
                     UnitEvidenceDiagnostic(

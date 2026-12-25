@@ -6,7 +6,7 @@ import asyncio
 import json
 import os
 from collections.abc import Awaitable, Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from typing import Protocol, runtime_checkable
 
@@ -18,6 +18,7 @@ from ncs_jd.application.ncs_source import (
     KsaKind,
     NcsSourceContractError,
     NcsSourceError,
+    NcsSourceFormatError,
     NcsSourcePort,
     NcsSourceTimeoutError,
     NcsSourceToolError,
@@ -38,6 +39,10 @@ DEFAULT_HEALTH_URL = "http://127.0.0.1:8766/health"
 DEFAULT_READY_URL = "http://127.0.0.1:8766/ready"
 DEFAULT_TIMEOUT_SECONDS = 30.0
 _DETAIL_INCLUDE = ("elements", "criteria", "ksa")
+# Newer NCS MCP servers answer in Markdown, which shortens long units. Documents
+# need every criterion and KSA line as published, so this app asks for JSON.
+# Servers that do not know the key ignore it.
+JSON_RESPONSE_META = {"ncs-mcp/response-format": "json"}
 _OPTIONAL_KIND_ORDER = {"career_path": 0, "qualification": 1, "job_base": 2}
 
 
@@ -79,7 +84,7 @@ class SdkStreamableHttpTransport:
             read_stream, write_stream = streams[0], streams[1]
             async with ClientSession(read_stream, write_stream) as session:
                 await session.initialize()
-                result = await session.call_tool(name, dict(arguments))
+                result = await session.call_tool(name, dict(arguments), meta=dict(JSON_RESPONSE_META))
         return _decode_sdk_result(result)
 
     async def get_json(self, url: str) -> HttpProbe:
@@ -161,6 +166,7 @@ class NcsMcpSourceAdapter(NcsSourcePort):
 
         rows = self._required_sequence(payload, "results", operation="ncs_search")
         candidates: dict[str, ScopeCandidate] = {}
+        matched_texts: dict[str, list[str]] = {}
         for index, raw_row in enumerate(rows):
             row = self._required_mapping(raw_row, f"results[{index}]", "ncs_search")
             result_type = self._optional_text(row, "type")
@@ -185,6 +191,8 @@ class NcsMcpSourceAdapter(NcsSourcePort):
                     f"results[{index}].path",
                     "ncs_search",
                 )
+                if (matched := self._optional_text(row, "text")) is not None:
+                    matched_texts.setdefault(unit_code, []).append(matched)
 
             candidate = ScopeCandidate(
                 classification_path=self._classification_path(path),
@@ -211,7 +219,10 @@ class NcsMcpSourceAdapter(NcsSourcePort):
                 candidates[unit_code] = candidate
 
         return sorted(
-            candidates.values(),
+            (
+                replace(item, matched_texts=tuple(sorted(set(matched_texts.get(code, ())))))
+                for code, item in candidates.items()
+            ),
             key=lambda item: (item.classification_path, item.unit_code, item.unit_name),
         )[:limit]
 
@@ -827,6 +838,8 @@ def _decode_sdk_result(result: object) -> object:
             return _normalize_sdk_mapping(decoded, is_error=is_error)
     if is_error:
         raise RuntimeError("MCP tool reported an error")
+    if any(isinstance(getattr(content, "text", None), str) for content in getattr(result, "content", ()) or ()):
+        raise NcsSourceFormatError("NCS MCP answered with text instead of JSON")
     return result
 
 
@@ -840,6 +853,7 @@ def _normalize_sdk_mapping(payload: Mapping[str, object], *, is_error: bool) -> 
 
 
 __all__ = [
+    "JSON_RESPONSE_META",
     "HttpProbe",
     "NcsMcpSourceAdapter",
     "NcsMcpTransport",

@@ -9,9 +9,15 @@ from pathlib import Path
 
 import pytest
 
-from ncs_jd.adapters.ncs_mcp_source import HttpProbe, NcsMcpSourceAdapter
+from ncs_jd.adapters.ncs_mcp_source import (
+    JSON_RESPONSE_META,
+    HttpProbe,
+    NcsMcpSourceAdapter,
+    _decode_sdk_result,
+)
 from ncs_jd.application.ncs_source import (
     NcsSourceContractError,
+    NcsSourceFormatError,
     NcsSourcePort,
     NcsSourceTimeoutError,
 )
@@ -288,3 +294,69 @@ def test_degraded_readiness_is_returned_without_leaking_response_payload() -> No
     assert status.ready is False
     assert status.error_code == "readiness_check_failed"
     assert "private" not in status.message
+
+
+def _text_result(text: str):
+    from types import SimpleNamespace
+
+    return SimpleNamespace(isError=False, structuredContent=None, content=[SimpleNamespace(text=text)])
+
+
+def test_search_keeps_the_criteria_and_ksa_lines_that_matched(responses: dict[str, object]) -> None:
+    adapter = _adapter(RecordingTransport(tool_responses={"ncs_search": [responses["search"]]}))
+
+    found = asyncio.run(adapter.search_scope_candidates("채용", 5))
+
+    assert {item.unit_code: item.matched_texts for item in found} == {
+        "0202020103_23v4": ("채용계획을 수립할 수 있다.",),
+        "0202020104_23v4": (),
+    }
+
+
+def test_markdown_only_answer_is_reported_as_a_format_problem() -> None:
+    with pytest.raises(NcsSourceFormatError) as caught:
+        _decode_sdk_result(_text_result("| 능력단위 | 코드 |\n|---|---|"))
+
+    assert caught.value.code == "ncs_source_text_only"
+    assert _decode_sdk_result(_text_result('{"ok": true}')) == {"ok": True}
+
+
+@pytest.mark.asyncio
+async def test_transport_asks_the_real_sdk_server_for_json() -> None:
+    """The request flag must reach the server through the installed MCP SDK."""
+
+    pytest.importorskip("mcp")
+    import socket
+
+    import uvicorn
+    from mcp.server.fastmcp import FastMCP
+
+    from ncs_jd.adapters.ncs_mcp_source import SdkStreamableHttpTransport
+
+    server = FastMCP("fixture", stateless_http=True)
+
+    @server.tool(structured_output=False)
+    def ncs_search(query: str) -> str:
+        meta = server.get_context().request_context.meta
+        asked = (meta.model_extra or {}) if meta is not None else {}
+        wants_json = asked.get("ncs-mcp/response-format") == "json"
+        return json.dumps({"ok": True, "query": query}) if wants_json else "| 표 글 |"
+
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+    running = uvicorn.Server(
+        uvicorn.Config(server.streamable_http_app(), host="127.0.0.1", port=port, log_level="error")
+    )
+    serving = asyncio.create_task(running.serve())
+    try:
+        while not running.started:
+            await asyncio.sleep(0.02)
+        transport = SdkStreamableHttpTransport(f"http://127.0.0.1:{port}/mcp", request_timeout_seconds=10)
+        payload = await transport.call_tool("ncs_search", {"query": "문서 작성"})
+    finally:
+        running.should_exit = True
+        await serving
+
+    assert JSON_RESPONSE_META == {"ncs-mcp/response-format": "json"}
+    assert payload == {"ok": True, "query": "문서 작성"}

@@ -79,6 +79,7 @@ from ncs_jd.application.llm_rewriter import LlmCliError, LlmCliPort, LlmProvider
 from ncs_jd.application.llm_scope_selection import ScopeSelectorPort
 from ncs_jd.application.ncs_source import (
     NcsSourceError,
+    NcsSourceFormatError,
     NcsSourcePort,
     OptionalReference,
     ScopeCandidate,
@@ -462,7 +463,7 @@ def create_api_router(
         except AutomaticDraftPlanningError as exc:
             return _safe_error(422, exc.code, str(exc))
         except NcsSourceError as exc:
-            return _safe_error(503, exc.code, "NCS 검색 서비스를 사용할 수 없습니다.")
+            return _safe_error(503, exc.code, _ncs_source_message(exc))
         except Exception:
             return _safe_error(503, "automatic_scope_error", "NCS 자동 매칭을 완료할 수 없습니다.")
 
@@ -492,7 +493,12 @@ def create_api_router(
                 ),
             ),
             scope_confirmation_required=True,
-            scope_match_notes=plan.match_notes,
+            # What the reader left out must be visible in the document too, because
+            # this route has no review step before it.
+            scope_match_notes=(
+                *plan.match_notes,
+                *(flag.message for flag in extraction.review_flags if flag.code == "section_skipped"),
+            ),
         )
         try:
             generated = await workflow.generate_draft(request)
@@ -829,10 +835,16 @@ def create_api_router(
         try:
             candidates = await ncs_source.search_scope_candidates(normalized_query, limit)
         except NcsSourceError as exc:
-            return _safe_error(503, exc.code, "NCS 검색 서비스를 사용할 수 없습니다.")
+            return _safe_error(503, exc.code, _ncs_source_message(exc))
         except Exception:
             return _safe_error(503, "ncs_source_error", "NCS 검색 서비스를 사용할 수 없습니다.")
-        return {"candidates": [_dataclass_json(candidate) for candidate in candidates]}
+        # matched_texts only helps the planner rank subcategories.
+        return {
+            "candidates": [
+                {key: value for key, value in _dataclass_json(candidate).items() if key != "matched_texts"}
+                for candidate in candidates
+            ]
+        }
 
     @router.post("/drafts")
     async def create_draft(
@@ -1232,6 +1244,15 @@ def _safe_workflow_diagnostics(exc: DraftingWorkflowError) -> dict[str, Any]:
             for item in diagnostics.unit_evidence
         ],
     }
+
+
+def _ncs_source_message(error: NcsSourceError) -> str:
+    if isinstance(error, NcsSourceFormatError):
+        return (
+            "연결한 NCS MCP가 JSON 대신 표 글로 답해서 문서를 만들 수 없습니다. "
+            "NCS MCP를 JSON 답을 지원하는 판으로 바꾼 뒤 다시 실행해 주세요."
+        )
+    return "NCS 검색 서비스를 사용할 수 없습니다."
 
 
 def _safe_error(

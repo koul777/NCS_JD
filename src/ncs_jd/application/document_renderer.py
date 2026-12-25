@@ -7,6 +7,7 @@ record.
 
 from __future__ import annotations
 
+import re
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from typing import Any, Literal, Protocol, runtime_checkable
@@ -244,8 +245,8 @@ def job_profile_to_markdown(profile: JobProfile) -> str:
             f"| 직무명 | {_md(title)} |",
             f"| 직무목적 | {_md(jd.job_purpose.text)} |",
             f"| 능력단위 | {_md(_grouped_by_subcategory(profile, profile.scope_selection.included_units, key=lambda unit: unit.unit_code, text=lambda unit: unit.unit_name))} |",
-            f"| 주요책무 | {_items(f'{item.title}: {item.summary}' for item in jd.duties)} |",
-            f"| 직무수행내용 | {_md(_grouped_by_subcategory(profile, jd.tasks, text=lambda item: f'{item.title}: {item.description}'))} |",
+            f"| 주요책무 | {_items(_titled(item.title, item.summary) for item in jd.duties)} |",
+            f"| 직무수행내용 | {_md(_grouped_by_subcategory(profile, jd.tasks, text=lambda item: _titled(item.title, item.description)))} |",
             f"| 핵심책임 | {_items(item.text for item in jd.responsibilities)} |",
             f"| 의사결정 권한 | {_items(item.text for item in jd.decision_authority)} |",
             f"| KPI·기대성과 | {_items(item.text for item in jd.kpis)} |",
@@ -379,8 +380,9 @@ def job_profile_to_template_values(profile: JobProfile) -> dict[str, str]:
             key=lambda unit: unit.unit_code,
             text=lambda unit: unit.unit_name,
         ),
-        "직무수행내용": _grouped_by_subcategory(
-            profile, jd.tasks, text=lambda item: f"{item.title}: {item.description}"
+        "직무수행내용": _announcement_duties_note(profile)
+        + _grouped_by_subcategory(
+            profile, jd.tasks, text=lambda item: _titled(item.title, item.description)
         ),
         "필요지식": _grouped_by_subcategory(profile, spec.knowledge),
         "필요기술": _grouped_by_subcategory(profile, spec.skills),
@@ -391,7 +393,7 @@ def job_profile_to_template_values(profile: JobProfile) -> dict[str, str]:
             part
             for part in (
                 _announcement_requirements_note(profile),
-                _ncs_basis_note(profile, all_flags),
+                _ncs_basis_note(profile, all_flags, with_announcement_duties=True),
                 DRAFT_DISCLAIMER,
             )
             if part
@@ -496,7 +498,12 @@ def _grouped_by_subcategory(
     return "\n".join(lines)
 
 
-def _ncs_basis_note(profile: JobProfile, flags: tuple[ReviewFlag, ...]) -> str:
+def _ncs_basis_note(
+    profile: JobProfile,
+    flags: tuple[ReviewFlag, ...],
+    *,
+    with_announcement_duties: bool = False,
+) -> str:
     """List the adopted unit codes per subcategory -- never internal ref IDs.
 
     The old note dumped ``ref-unit-…`` identifiers straight into the document.
@@ -518,17 +525,36 @@ def _ncs_basis_note(profile: JobProfile, flags: tuple[ReviewFlag, ...]) -> str:
         "직무수행내용·필요지식·필요기술·직무수행태도는 위 능력단위의 정의 및 "
         "능력단위요소별 KSA에서 도출하였습니다."
     )
+    if with_announcement_duties and profile.job_description.responsibilities:
+        lines.append("직무수행내용의 '공고 업무'는 공고문에서 옮긴 조직 입력이며 NCS 근거가 아닙니다.")
     for flag in flags:
         lines.append(f"※ 검토 필요({flag.code.value}): {flag.message}")
     return "\n".join(lines)
+
+
+def _titled(title: str, detail: str) -> str:
+    """``제목: 설명``, or the title alone when NCS gives the same text for both."""
+
+    same = " ".join(title.split()) == " ".join(detail.split())
+    return title if same else f"{title}: {detail}"
 
 
 def _coded_label(code: str, label: str) -> str:
     return f"{code}. {label}" if label else code
 
 
+# Characters that Markdown would take as emphasis, code, a link or strikethrough
+# and drop from the document: *필수, [공지](주소), __init__, ~~접수~~.
+_MD_SPECIAL_RE = re.compile(
+    r"[\\|*`\[\]]|~(?=~)|(?<=~)~|(?<![0-9A-Za-z가-힣])_|_(?![0-9A-Za-z가-힣])"
+)
+_MD_BREAK_TAG_RE = re.compile(r"(<br\s*/?)>", re.IGNORECASE)
+
+
 def _md(value: object) -> str:
-    return str(value).replace("\\", "\\\\").replace("|", "\\|").replace("\r\n", "<br>").replace("\n", "<br>")
+    escaped = _MD_SPECIAL_RE.sub(lambda match: "\\" + match.group(), str(value))
+    escaped = _MD_BREAK_TAG_RE.sub(r"\1\\>", escaped)
+    return escaped.replace("\r\n", "<br>").replace("\n", "<br>")
 
 
 def _items(values: Iterable[object]) -> str:
@@ -564,6 +590,20 @@ def _target_level(profile: JobProfile) -> str:
     org = level.organization_value or "조직 입력 필요"
     ncs = ", ".join(level.ncs_level_references) or "참고 없음"
     return _md(f"조직 목표: {org}; NCS 수준 참고: {ncs}; 자동 동일시하지 않음")
+
+
+def _announcement_duties_note(profile: JobProfile) -> str:
+    """Put the posting's own duties ahead of the NCS tasks in agency templates.
+
+    Agency templates have no 핵심책임 row, so without this the duties the agency
+    wrote would be missing from the finished document.
+    """
+
+    duties = [item.text.strip() for item in profile.job_description.responsibilities]
+    if not any(duties):
+        return ""
+    lines = ["○ (공고 업무, 조직 입력)", *(f"· {duty}" for duty in dict.fromkeys(duties) if duty)]
+    return "\n".join(lines) + "\n"
 
 
 def _announcement_requirements_note(profile: JobProfile) -> str:

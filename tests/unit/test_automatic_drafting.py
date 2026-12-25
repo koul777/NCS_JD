@@ -10,6 +10,9 @@ from ncs_jd.application.announcement_extraction import (
 from ncs_jd.application.automatic_drafting import (
     AutomaticDraftPlanningError,
     _category_unit_budgets,
+    _duty_clauses,
+    _query_terms,
+    _title_terms,
     _search_variants,
     plan_automatic_scope,
 )
@@ -370,3 +373,274 @@ async def test_sensitive_investigation_and_survey_duties_stay_organization_only(
     assert all(duty in plan.duties for duty in duties)
     note = next(item for item in plan.match_notes if "NCS 매칭 제외" in item)
     assert duties[2] in note and duties[3] in note and duties[4] in note
+
+
+_OFFICE_UNITS = {
+    "인사": ("02", [("급여지급", "직원 급여를 계산하고 지급한다."), ("인력채용", "채용 공고를 내고 선발한다.")]),
+    "회계·감사": ("03", [("전표관리", "전표를 작성하고 증빙을 확인한다."), ("결산처리", "결산을 처리한다.")]),
+    "문헌정보관리": ("04", [("장서개발관리", "도서를 수집한다."), ("독서문화프로그램운영", "독서 지도를 운영한다.")]),
+    "사무행정": ("05", [("문서작성", "문서를 작성한다."), ("문서관리", "문서를 접수하고 보관한다.")]),
+}
+
+
+class OfficeSource:
+    """Return every unit that shares any word with the query, as ncs_search may."""
+
+    def __init__(self) -> None:
+        self.rows = [
+            ScopeCandidate(
+                classification_path=f"경영 > 사무 > 지원 > {name}",
+                duty_definition=f"{name} 일을 하는 직무",
+                unit_code=f"FIXTURE-NOT-NCS-{code}{index}",
+                unit_name=unit,
+                unit_level="3",
+                unit_definition=definition,
+                major_code="01",
+                major_name="경영",
+                middle_code="01",
+                middle_name="사무",
+                small_code="01",
+                small_name="지원",
+                sub_code=code,
+                sub_name=name,
+            )
+            for name, (code, units) in _OFFICE_UNITS.items()
+            for index, (unit, definition) in enumerate(units, start=1)
+        ]
+
+    async def search_scope_candidates(self, query: str, limit: int = 20):
+        words = query.split()
+        return [
+            row
+            for row in self.rows
+            if any(
+                word in f"{row.sub_name} {row.unit_name} {row.unit_definition}" for word in words
+            )
+        ][:limit]
+
+
+async def _office_plan(*duties: str, title: str = "행정직"):
+    role = RoleCandidate(
+        "role-1", _item("role_title", title), duties=tuple(_item("duty", duty) for duty in duties)
+    )
+    return await plan_automatic_scope(AnnouncementExtraction("a", (role,), ()), OfficeSource())
+
+
+def _labels(plan) -> list[str]:
+    return [path.label.split(" > ")[-1] for path in plan.classification_paths]
+
+
+@pytest.mark.asyncio
+async def test_unused_subcategory_slots_stay_empty() -> None:
+    plan = await _office_plan("문서 작성", "문서 접수")
+
+    assert _labels(plan) == ["사무행정"]
+
+
+@pytest.mark.asyncio
+async def test_duty_without_ncs_evidence_is_named_and_adds_no_subcategory() -> None:
+    plan = await _office_plan("문서 작성", "아동 승하차 지도")
+
+    assert _labels(plan) == ["사무행정"]
+    note = next(note for note in plan.match_notes if "미확보" in note)
+    assert "아동 승하차 지도" in note
+    assert "문서 작성" not in note
+    assert "아동 승하차 지도" in plan.duties
+
+
+@pytest.mark.asyncio
+async def test_one_duty_naming_two_fields_selects_both() -> None:
+    plan = await _office_plan("급여 지급 및 전표 작성")
+
+    assert set(_labels(plan)) == {"인사", "회계·감사"}
+    assert not any("미확보" in note for note in plan.match_notes)
+
+
+@pytest.mark.asyncio
+async def test_only_the_unmatched_part_of_a_duty_is_named() -> None:
+    plan = await _office_plan("전표 작성과 드론 촬영")
+
+    note = next(note for note in plan.match_notes if "미확보" in note)
+    assert _labels(plan) == ["회계·감사"]
+    assert "'드론 촬영'" in note
+
+
+def test_duty_clauses_keep_nouns_ending_in_gwa_and_bare_actions() -> None:
+    assert _duty_clauses(("성과 관리", "예산 편성 및 집행", "그 밖에 부서장이 지시하는 업무")) == (
+        ("성과 관리", 0),
+        ("예산 편성 및 집행", 1),
+    )
+    assert _duty_clauses(("경영성과 분석", "전표 작성과 드론 촬영")) == (
+        ("경영성과 분석", 0),
+        ("전표 작성", 1),
+        ("드론 촬영", 1),
+    )
+    assert _duty_clauses(("비품 구매와 차량 배차",)) == (("비품 구매", 0), ("차량 배차", 0))
+
+
+@pytest.mark.asyncio
+async def test_planning_errors_say_what_to_write_next() -> None:
+    async def message(extraction: AnnouncementExtraction) -> str:
+        with pytest.raises(AutomaticDraftPlanningError) as caught:
+            await plan_automatic_scope(extraction, OfficeSource())
+        return str(caught.value)
+
+    def announcement(title: str | None, *duties: str) -> AnnouncementExtraction:
+        role = RoleCandidate(
+            "role-1",
+            _item("role_title", title) if title else None,
+            duties=tuple(_item("duty", duty) for duty in duties),
+        )
+        return AnnouncementExtraction("a", (role,), ())
+
+    assert "'담당업무'라고 제목을" in await message(AnnouncementExtraction("a", (), ()))
+    assert "직무명 칸에" in await message(announcement(None, "문서 작성"))
+    assert "붙임 문서를 올리거나" in await message(announcement("행정직", "붙임 참조"))
+    assert "'반려견 산책 대행'" in await message(announcement("돌봄", "반려견 산책 대행"))
+    assert "실제로 하는 일을" in await message(announcement("행정직", "기타 부서에서 지시하는 업무"))
+
+
+@pytest.mark.asyncio
+async def test_same_clause_in_two_duties_is_not_reported_as_unmatched() -> None:
+    plan = await _office_plan("급여 지급 및 문서 작성", "문서 작성")
+
+    assert not any("미확보" in note for note in plan.match_notes)
+
+
+class PowerSource:
+    """The same equipment under 설계, 시공 and 운영."""
+
+    async def search_scope_candidates(self, query: str, limit: int = 20):
+        rows = []
+        for code, name, definition, unit in (
+            ("05", "전기설비설계", "전기설비를 계획하고 설계하는 일", "수변전설비설계"),
+            ("06", "전기설비운영", "전기설비를 점검하고 운전하는 일", "수변전설비운영"),
+            ("07", "내선공사", "전기설비를 시공하는 일", "수변전설비공사"),
+        ):
+            rows.append(
+                ScopeCandidate(
+                    classification_path=f"전기·전자 > 전기 > 전기 > {name}",
+                    duty_definition=definition,
+                    unit_code=f"FIXTURE-NOT-NCS-{code}",
+                    unit_name=unit,
+                    unit_level="4",
+                    unit_definition=f"{unit}를 하는 능력",
+                    major_code="19",
+                    major_name="전기·전자",
+                    middle_code="01",
+                    middle_name="전기",
+                    small_code="01",
+                    small_name="전기",
+                    sub_code=code,
+                    sub_name=name,
+                )
+            )
+        return rows
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("duty", "expected"),
+    [("수변전설비 유지보수", "전기설비운영"), ("수변전설비 설계", "전기설비설계"), ("수변전설비 시공", "내선공사")],
+)
+async def test_stated_action_separates_design_installation_and_maintenance(
+    duty: str, expected: str
+) -> None:
+    role = RoleCandidate("role-1", _item("role_title", "전기"), duties=(_item("duty", duty),))
+    plan = await plan_automatic_scope(AnnouncementExtraction("a", (role,), ()), PowerSource())
+
+    assert _labels(plan) == [expected]
+
+
+@pytest.mark.parametrize(
+    ("title", "terms"),
+    [("환경미화원", ("환경미화",)), ("인사 담당", ("인사",)), ("산림 감시원", ("산림", "감시"))],
+)
+def test_job_title_is_searched_without_the_word_for_a_person(title: str, terms: tuple[str, ...]) -> None:
+    assert _title_terms(title) == terms
+
+
+def test_words_that_only_look_like_they_end_in_a_particle_stay_whole() -> None:
+    assert _query_terms("경영평가 보고서")[0] == "경영평가"
+    assert _query_terms("생활 지도와 상담")[1] == "지도"
+    assert _query_terms("보고서를 검토")[0] == "보고서"
+
+
+def test_two_actions_on_one_object_are_one_clause() -> None:
+    assert _duty_clauses(("교환과 환불 처리",)) == (("교환과 환불 처리", 0),)
+    assert _duty_clauses(("채용 계획 수립과 공고",)) == (("채용 계획 수립과 공고", 0),)
+
+
+class TitleSource:
+    """A field named by the job title, and unrelated ones sharing a word with a duty."""
+
+    rows = {
+        "환경미화": ("청소관리", "건물을 청소한다."),
+        "주택관리": ("입주관리", "열쇠 반납을 받는다."),
+        "항공장비관리": ("보급지원", "장비 반납을 받는다."),
+    }
+
+    async def search_scope_candidates(self, query: str, limit: int = 20):
+        return [
+            ScopeCandidate(
+                classification_path=f"시설 > 관리 > 지원 > {name}",
+                duty_definition=f"{name} 일을 하는 직무",
+                unit_code=f"FIXTURE-NOT-NCS-T{index}",
+                unit_name=unit,
+                unit_level="2",
+                unit_definition=definition,
+                major_code="11",
+                major_name="시설",
+                middle_code="01",
+                middle_name="관리",
+                small_code="01",
+                small_name="지원",
+                sub_code=f"0{index}",
+                sub_name=name,
+            )
+            for index, (name, (unit, definition)) in enumerate(self.rows.items(), start=1)
+            if any(word in f"{name} {unit} {definition}" for word in query.split())
+        ]
+
+
+@pytest.mark.asyncio
+async def test_job_title_decides_between_fields_that_share_one_word() -> None:
+    role = RoleCandidate(
+        "role-1",
+        _item("role_title", "환경미화원"),
+        duties=(_item("duty", "건물 청소"), _item("duty", "물품 반납 확인")),
+    )
+    plan = await plan_automatic_scope(AnnouncementExtraction("a", (role,), ()), TitleSource())
+
+    assert _labels(plan) == ["환경미화"]
+    assert any("미확보" in note and "물품 반납 확인" in note for note in plan.match_notes)
+
+
+@pytest.mark.asyncio
+async def test_word_found_only_in_a_definition_never_selects_a_field_by_itself() -> None:
+    role = RoleCandidate("role-1", _item("role_title", "사서"), duties=(_item("duty", "도서 반납 확인"),))
+
+    with pytest.raises(AutomaticDraftPlanningError) as caught:
+        await plan_automatic_scope(AnnouncementExtraction("a", (role,), ()), TitleSource())
+
+    assert caught.value.code == "ncs_scope_not_found"
+    assert "NCS 세분류 이름" in str(caught.value)
+
+
+@pytest.mark.asyncio
+async def test_single_word_match_asks_the_person_to_check() -> None:
+    class TwoFields(TitleSource):
+        rows = {"주택관리": ("열쇠반납", "열쇠를 받는다."), "항공장비관리": ("장비반납", "장비를 받는다.")}
+
+    role = RoleCandidate("role-1", _item("role_title", "도우미"), duties=(_item("duty", "반납 확인"),))
+    plan = await plan_automatic_scope(AnnouncementExtraction("a", (role,), ()), TwoFields())
+
+    assert len(_labels(plan)) == 1
+    assert any("다른 직무의 세분류일 수 있습니다" in note for note in plan.match_notes)
+
+
+@pytest.mark.asyncio
+async def test_cooperation_and_reporting_add_no_field() -> None:
+    plan = await _office_plan("문서 작성", "유관 부서 협업 및 결과 보고")
+
+    assert _labels(plan) == ["사무행정"]

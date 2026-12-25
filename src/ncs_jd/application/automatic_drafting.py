@@ -3,12 +3,18 @@
 from __future__ import annotations
 
 import asyncio
+import math
 import re
 from collections import Counter
 from collections.abc import Iterable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
-from ncs_jd.application.announcement_extraction import AnnouncementExtraction, RoleCandidate
+from ncs_jd.application.announcement_extraction import (
+    AnnouncementExtraction,
+    RoleCandidate,
+    is_attachment_reference,
+)
+from ncs_jd.application.bounded_calls import call_in_order
 from ncs_jd.application.llm_scope_selection import (
     ScopeSelectionCandidate,
     ScopeSelectionRequest,
@@ -21,6 +27,7 @@ from ncs_jd.domain.job_profile import ClassificationPath, IncludedUnit
 
 _TOKEN_RE = re.compile(r"[0-9A-Za-z가-힣]{2,}")
 _MAX_DUTY_QUERIES = 12
+_MAX_DUTY_CLAUSES = 24
 _MAX_SEARCH_VARIANTS_PER_DUTY = 8
 _SEARCH_LIMIT = 40
 _EXPANSION_LIMIT = 100
@@ -56,6 +63,12 @@ _PARTICLE_SUFFIXES = (
     "로",
     "도",
     "만",
+)
+# 조사처럼 끝나지만 낱말의 일부인 것. 경영평가를 경영평으로, 진로지도를 진로지로 자르지 않음.
+_NOUN_ENDING_RE = re.compile(
+    r"(?:평가|원가|단가|물가|추가|허가|인가|국가|휴가|여가|전문가|지도|제도|용도|정도|한도|온도|습도|속도|농도|각도|"
+    r"도로|경로|진로|통로|선로|수로|회로|피로|놀이|길이|높이|깊이|조이|회의|협의|심의|결의|문의|강의|동의|합의|유의|"
+    r"불만|동의서|결과|성과|효과|학과|부과|통과|교과|경과|초과|자본|이용|기계)$"
 )
 _SEARCH_STOPWORDS = frozenset(
     {
@@ -117,13 +130,58 @@ _ACTION_TERMS = frozenset(
         "훈련",
     }
 )
+# 어느 직무에나 붙는 말. 이 말만 맞으면 NCS 근거로 보지 않음.
+_WEAK_TERMS = _ACTION_TERMS | frozenset(
+    """
+    작성 정리 지원 준비 확인 처리 접수 발송 배포 요청 신고 입력 제작 응대 안내 보고 현황 자료 서비스 검토 조사 분석 개선
+    기획 추진 진행 협조 협의 조정 총괄 보조 대행 개최 제출 등록 변경 변동 취합 배부 발급 지급 집행 검수 구축 개발 활용
+    만들기 고치기 챙기기 점검표 지도 확보 유지 업데이트 게시 예약 전달 제정 개정 폐지 수발 구입 정산 검증 평가 신청 수립 이행 참여 전산 문의
+    결과 부서 유관 협업 관련 내부 외부 신규 전체 각종 일반 기본 주요 직원 직원들 담당자 사업 프로그램 시스템 지속 상시 정기 연간 월간 매월 매일
+    """.split()
+)
+_SUBCATEGORY_NAME_HIT = 1.2
+_UNIT_NAME_HIT = 1.0
+_DEFINITION_HIT = 0.8
+_SEARCH_ONLY_HIT = 0.5
+_WEAK_TERM_WEIGHT = 0.3
+_UNKNOWN_ACTION_WEIGHT = 0.6
+# 업무에 적힌 말 가운데 이만큼은 세분류에서 확인돼야 근거로 봄. 검색으로만 걸린 말은 절반만 셈.
+_MIN_DUTY_COVERAGE = 0.45
+# "주문하기", "모자라면"처럼 활용한 말. NCS에서 찾지 못하면 업무를 설명하는 말로 세지 않음.
+_CONJUGATED_RE = re.compile(r"(?:고|면|서|며|게|기|다|요|해|줘|워)$")
+_CLAUSE_SPLIT_RE = re.compile(r"\s+및\s+|\s*[,;]\s*|:\s+|(?<=[가-힣]{2})[와과]\s+")
+# "성과 관리"의 과는 조사가 아니고 "작성과 배포"의 과는 조사임.
+_NOUN_ENDING_GWA_RE = re.compile(r"(?:성과|효과|결과|학과|교과|경과|통과|부과|초과|[내외]과)$")
+_SEONG_ACTION_RE = re.compile(r"(?:작성|편성|구성|양성|육성|조성|형성|생성|합성)과$")
+# 직무명에서 떼어 내는 말. '환경미화원'과 '구매 담당'은 NCS 세분류 '환경미화', '구매관리'로 찾음.
+_ROLE_SUFFIX_RE = re.compile(
+    r"(?<=[가-힣]{2})(?:담당자|담당관|담당|관리자|관리원|관리인|작업원|연구사|연구원|전문가|전문관|지도사|지도원|"
+    r"운영자|상담원|안내원|보조원|교사|강사|기사|직원|요원|인력|지원|보조|직|원|사|공)$"
+)
+_GENERIC_TITLE_TERMS = frozenset(
+    "담당 담당자 직원 업무 근무 근무자 보조 지원 관리 운영 기사 강사 감독 요원 인력 전문 계약직 기간제 공무직 일반 일반직 서비스 센터 작업 작업원 관리원".split()
+)
+_MAX_TITLE_TERMS = 2
+# 세분류 이름에 있는 말이라도 여러 세분류에 흔하면 그것만으로 고르지 않음.
+_TELLING_WEIGHT = 0.33
+# 세분류 하나에서만 쓰는 말이 능력단위 이름에 있거나, 정의에 있으면서 다른 말이 세분류 이름과 맞으면
+# 그것만으로도 근거로 봄.
+_UNIQUE_WEIGHT = 1.0
+# 직무명이 세분류를 가리키면 그 세분류의 점수를 이만큼까지 올림. 업무와 맞는 말이 하나도 없으면 올릴 점수도 없음.
+_TITLE_BOOST = 1.0
+_TITLE_CONFIRMED = 0.8
+_TITLED_GAIN = 2.0
+# 같은 직무의 다른 업무에서도 근거가 나온 세분류를 앞세움.
+_COHERENCE_BOOST = 0.6
+# 업무에서 가장 잘 맞는 세분류와 견주어 이만큼 맞으면 그 업무를 맡을 수 있다고 봄.
+_SHARED_DUTY_FIT = 0.75
 _MAINTENANCE_INTENT = frozenset(
     {"점검", "정기점검", "자체점검", "자율점검", "검사", "유지보수", "유지관리", "정비", "교체", "보수", "수리", "조치", "결함", "대응"}
 )
 _DESIGN_INTENT = frozenset({"설계", "기획", "계획"})
 _INSTALLATION_INTENT = frozenset({"설치", "시공", "공사"})
 _GENERIC_ASSIGNMENT_DUTY_RE = re.compile(
-    r"(?:기타|그\s*밖의).*?(?:소속|부서|기관).*?(?:부여|지시|분장).*?(?:업무|사항)",
+    r"(?:기타|그\s*밖[의에]|그\s*외|이\s*외).*?(?:소속|부서|기관).*?(?:부여|지시|분장).*?(?:업무|사항)",
 )
 _ORGANIZATION_ONLY_DUTY_RES = (
     re.compile(r"(?=.*(?:성희롱|성폭력|인권침해))(?=.*(?:조사|처리))"),
@@ -156,6 +214,44 @@ class _UnitMatch:
     candidate: ScopeCandidate
     score: float = 0.0
     query_hits: int = 0
+    support: float = 0.0
+
+
+@dataclass(frozen=True, slots=True)
+class _DutyTerm:
+    """A word from a duty, how it was searched, and how much it tells."""
+
+    aliases: tuple[str, ...]
+    weak: bool
+    weight: float
+    found_units: frozenset[str]
+
+    def hit(self, candidate: ScopeCandidate) -> float:
+        fields = (
+            (candidate.sub_name, _SUBCATEGORY_NAME_HIT),
+            (candidate.unit_name, _UNIT_NAME_HIT),
+            (f"{candidate.unit_definition or ''} {candidate.duty_definition or ''}", _DEFINITION_HIT),
+        )
+        for text, strength in fields:
+            compact = "".join((text or "").split()).casefold()
+            if any(alias in compact for alias in self.aliases):
+                return strength
+        return _SEARCH_ONLY_HIT if candidate.unit_code in self.found_units else 0.0
+
+
+@dataclass(frozen=True, slots=True)
+class _CategoryFit:
+    """How well one subcategory explains one duty."""
+
+    score: float
+    coverage: float
+    matched_terms: tuple[str, ...]
+    # One telling word matched; the title, another duty or the subcategory name must agree.
+    thin: bool = False
+    # The job title names this subcategory.
+    titled: bool = False
+    # A telling word is in the name of a unit, or every search led to this subcategory.
+    last_resort: bool = False
 
 
 @dataclass(slots=True)
@@ -163,8 +259,6 @@ class _CategoryMatch:
     candidate: ScopeCandidate
     scores_by_duty: dict[int, float] = field(default_factory=dict)
     variants_by_duty: dict[int, set[str]] = field(default_factory=dict)
-    units_by_duty: dict[int, set[str]] = field(default_factory=dict)
-    evidence_by_duty: dict[int, set[str]] = field(default_factory=dict)
 
     @property
     def total_score(self) -> float:
@@ -173,10 +267,6 @@ class _CategoryMatch:
     @property
     def duty_hits(self) -> int:
         return len(self.scores_by_duty)
-
-    @property
-    def unit_hits(self) -> int:
-        return len(set().union(*self.units_by_duty.values())) if self.units_by_duty else 0
 
 
 async def plan_automatic_scope(
@@ -197,7 +287,13 @@ async def plan_automatic_scope(
     override = (job_title_override or "").strip()
     role = _select_role(extraction, require_title=not bool(override))
     title = override or (role.role_title.text.strip() if role.role_title else "")
-    duties = tuple(dict.fromkeys(item.text.strip() for item in role.duties if item.text.strip()))
+    duties = tuple(
+        dict.fromkeys(
+            item.text.strip()
+            for item in role.duties
+            if item.text.strip() and not is_attachment_reference(item.text)
+        )
+    )
     if not title or not duties:
         raise AutomaticDraftPlanningError(
             "announcement_job_details_missing",
@@ -209,7 +305,8 @@ async def plan_automatic_scope(
     if not matching_duties:
         raise AutomaticDraftPlanningError(
             "announcement_job_details_missing",
-            "공고문에서 NCS와 연결할 구체적인 직무수행내역을 찾지 못했습니다.",
+            f"{_quoted(duties)}만으로는 NCS에서 찾을 업무를 정할 수 없습니다. "
+            "'회의록 작성'처럼 실제로 하는 일을 한 줄에 하나씩 적어 주세요.",
         )
 
     if scope_selector is not None:
@@ -225,12 +322,17 @@ async def plan_automatic_scope(
         if selected_plan is not None:
             return selected_plan
 
-    queries = matching_duties[:_MAX_DUTY_QUERIES]
+    clauses = _duty_clauses(duties)[:_MAX_DUTY_CLAUSES]
+    queries = tuple(clause for clause, _ in clauses)
+    owners = tuple(owner for _, owner in clauses)
     unit_matches: dict[str, _UnitMatch] = {}
     category_matches: dict[tuple[str, str, str, str], _CategoryMatch] = {}
 
     variants_by_duty = tuple(_search_variants(query) for query in queries)
-    unique_variants = tuple(dict.fromkeys(variant for variants in variants_by_duty for variant in variants))
+    title_terms = _title_terms(title)
+    unique_variants = tuple(
+        dict.fromkeys((*(variant for variants in variants_by_duty for variant in variants), *title_terms))
+    )
     search_results = await _search_many(source, unique_variants, _SEARCH_LIMIT)
 
     for query_index, query in enumerate(queries):
@@ -294,25 +396,41 @@ async def plan_automatic_scope(
                     + lexical_fit
                 )
                 category_match.variants_by_duty.setdefault(query_index, set()).add(variant)
-                category_match.units_by_duty.setdefault(query_index, set()).update(unit_codes)
-                category_match.evidence_by_duty.setdefault(query_index, set()).update(
-                    " ".join(
-                        value or ""
-                        for value in (
-                            item.classification_path,
-                            item.duty_definition,
-                            item.unit_name,
-                            item.unit_definition,
-                        )
-                    )
-                    for item in category_candidates
-                )
 
-    selected_categories = _select_categories(category_matches, queries, title)
+    for term in title_terms:
+        for candidate in search_results[term]:
+            category = _category_key(candidate)
+            if category is None or not candidate.unit_code.strip() or not candidate.unit_name.strip():
+                continue
+            unit_matches.setdefault(candidate.unit_code, _UnitMatch(candidate))
+            category_matches.setdefault(category, _CategoryMatch(candidate))
+    matched_texts: dict[str, set[str]] = {}
+    for found in search_results.values():
+        for candidate in found:
+            matched_texts.setdefault(candidate.unit_code, set()).update(candidate.matched_texts)
+    evidence_texts = {
+        code: tuple("".join(text.split()).casefold() for text in sorted(texts))
+        for code, texts in matched_texts.items()
+        if texts
+    }
+    duty_terms_by_query = tuple(
+        _duty_terms(query, search_results, unit_matches, evidence_texts) for query in queries
+    )
+    fits = _category_fits(queries, duty_terms_by_query, unit_matches, title_terms)
+    clause_weights = tuple(1.0 / owners.count(owner) for owner in owners)
+    titled = frozenset(key for by_category in fits for key, fit in by_category.items() if fit.titled)
+    # One common word is not evidence. When there is nothing else, a word in the name of
+    # a unit may still stand, and the note below asks the person to check it.
+    assignment = _select_categories(fits, clause_weights, titled) or _select_categories(
+        fits, clause_weights, titled, allow_thin=True
+    )
+    selected_categories = tuple(assignment)
     if not selected_categories:
         raise AutomaticDraftPlanningError(
             "ncs_scope_not_found",
-            "직무수행내역과 연결되는 NCS 세분류를 찾지 못했습니다.",
+            f"NCS에서 근거를 찾지 못한 업무: {_quoted(tuple(dict.fromkeys(queries)))}. "
+            "업무 이름을 '문서 작성', '시설 점검'처럼 무엇을 어떻게 하는지 드러나게 바꿔 적어 주세요. "
+            "직무명을 '사무행정', '문헌정보관리' 같은 NCS 세분류 이름으로 적어도 찾을 수 있습니다.",
         )
 
     # Once a subcategory is selected, query it explicitly so the scope is not
@@ -339,6 +457,10 @@ async def plan_automatic_scope(
                 continue
             match = unit_matches.setdefault(candidate.unit_code, _UnitMatch(candidate))
             match.score += baseline / (rank + 2)
+    for match in unit_matches.values():
+        match.support = sum(
+            _unit_support(terms, match.candidate) for terms in duty_terms_by_query
+        )
 
     paths: list[ClassificationPath] = []
     units: list[IncludedUnit] = []
@@ -347,7 +469,7 @@ async def plan_automatic_scope(
         notes.append(
             "NCS 매칭 제외 — '"
             + "', '".join(ignored_generic_duties)
-            + "'은 조직 고유 지시 업무로 보존하되 NCS 세분류·능력단위 선정 근거로 사용하지 않았습니다."
+            + "' 항목은 조직 고유 지시 업무로 보존하되 NCS 세분류·능력단위 선정 근거로 사용하지 않았습니다."
         )
     for category_index, category in enumerate(selected_categories):
         matches = [item for item in unit_matches.values() if _category_key(item.candidate) == category]
@@ -361,7 +483,14 @@ async def plan_automatic_scope(
             # an entire occupation. Keep only units returned by the bounded
             # duty queries; expansion remains available to normal searches.
             matches = [item for item in matches if item.query_hits > 0]
-        matches.sort(key=lambda item: (-item.query_hits, -item.score, item.candidate.unit_code))
+        matches.sort(
+            key=lambda item: (
+                -round(item.support, 6),
+                -item.query_hits,
+                -item.score,
+                item.candidate.unit_code,
+            )
+        )
         matches = matches[:_MAX_UNITS_PER_SUBCATEGORY]
         if not matches:
             continue
@@ -387,20 +516,25 @@ async def plan_automatic_scope(
                 )
             )
         subcategory = representative.sub_name or representative.classification_path
-        definition = (representative.duty_definition or "세분류 직무정의 없음").strip()
-        matched_terms = sorted(
-            {
-                variant
-                for variants in category_matches[category].variants_by_duty.values()
-                for variant in variants
-            },
-            key=lambda value: (len(value), value),
+        definition = (representative.duty_definition or "").strip()
+        covered = assignment[category]
+        matched_terms = tuple(
+            dict.fromkeys(
+                term for index in covered for term in fits[index][category].matched_terms
+            )
         )
         notes.append(
             f"핵심 매칭 근거 — {category[3]} {subcategory}: 공고문 업무 "
-            f"{category_matches[category].duty_hits}건의 핵심어 "
-            f"'{', '.join(matched_terms[:8])}'와 NCS 검색 결과를 합산해 선정했습니다. "
-            f"직무정의: {definition[:350]}"
+            f"{len({owners[index] for index in covered})}건"
+            f"('{"', '".join(_shorten(queries[index]) for index in covered)}')의 "
+            f"핵심어('{', '.join(matched_terms[:8])}')와 NCS 검색 결과를 합산해 선정했습니다."
+            + (
+                " 낱말 하나만 맞아 다른 직무의 세분류일 수 있습니다. 맞지 않으면 직무명을 "
+                "'문헌정보관리'처럼 NCS 세분류 이름으로 적고 다시 만들어 주세요."
+                if all(fits[index][category].thin for index in covered)
+                else ""
+            )
+            + (f" 직무정의: {definition[:350]}" if definition else "")
         )
         if len(units) >= _MAX_TOTAL_UNITS:
             break
@@ -409,6 +543,13 @@ async def plan_automatic_scope(
         raise AutomaticDraftPlanningError(
             "ncs_units_not_found",
             "선정 세분류에서 사용할 NCS 능력단위를 찾지 못했습니다.",
+        )
+    uncovered = _uncovered_duties(duties, clauses, assignment)
+    if uncovered:
+        notes.append(
+            f"NCS 근거 미확보 업무: '{"', '".join(uncovered)}'. "
+            f"이번에 고른 세분류(최대 {_MAX_SUBCATEGORIES}개)의 능력단위로 연결하지 못했습니다. "
+            "업무 문구는 공고문 그대로 남기고 NCS 근거는 붙이지 않았습니다."
         )
     notes.append(
         f"선정 능력단위 {len(units)}개: "
@@ -505,13 +646,13 @@ async def _plan_with_selector(
         notes.append(
             "NCS 매칭 제외 — '"
             + "', '".join(ignored_generic_duties)
-            + "'은 조직 고유 지시 업무로 보존하되 NCS 세분류·능력단위 선정 근거로 사용하지 않았습니다."
+            + "' 항목은 조직 고유 지시 업무로 보존하되 NCS 세분류·능력단위 선정 근거로 사용하지 않았습니다."
         )
     if result.unmatched_duties:
         notes.append(
             "NCS 근거 미확보 업무 — '"
             + "', '".join(result.unmatched_duties)
-            + "'은 후보 능력단위로 연결하지 못했습니다. 조직 입력으로만 보존됩니다."
+            + "' 항목은 후보 능력단위로 연결하지 못했습니다. 조직 입력으로만 보존됩니다."
         )
     notes.append(
         f"선정 능력단위 {len(units)}개: "
@@ -656,16 +797,32 @@ def _select_role(
     *,
     require_title: bool = True,
 ) -> RoleCandidate:
-    eligible = [
+    with_duties = [
         (index, role)
         for index, role in enumerate(extraction.role_candidates)
-        if (role.role_title is not None or not require_title) and role.duties
+        if any(not is_attachment_reference(duty.text) for duty in role.duties)
+    ]
+    eligible = [
+        (index, role)
+        for index, role in with_duties
+        if role.role_title is not None or not require_title
     ]
     if not eligible:
-        raise AutomaticDraftPlanningError(
-            "announcement_job_details_missing",
-            "공고문에서 직무명과 직무수행내역을 찾지 못했습니다.",
-        )
+        if with_duties:
+            message = "공고문에서 업무는 읽었지만 직무명을 찾지 못했습니다. 직무명 칸에 적어 주세요."
+        elif any(flag.code == "attachment_reference_only" for flag in extraction.review_flags) or any(
+            role.duties for role in extraction.role_candidates
+        ):
+            message = (
+                "공고문에는 붙임 문서를 보라는 말만 있고 업무 내용이 없습니다. "
+                "붙임 문서를 올리거나 업무를 붙여넣어 주세요."
+            )
+        else:
+            message = (
+                "공고문에서 업무를 찾지 못했습니다. '담당업무'라고 제목을 적고 "
+                "그 아래에 업무를 한 줄에 하나씩 적어 주세요."
+            )
+        raise AutomaticDraftPlanningError("announcement_job_details_missing", message)
     # More concrete duties win; source order is the stable tie-breaker.
     return max(
         eligible,
@@ -700,6 +857,72 @@ def _matching_duties(duties: tuple[str, ...]) -> tuple[str, ...]:
             if clause and clause not in expanded:
                 expanded.append(clause)
     return tuple(expanded)
+
+
+def _duty_clauses(duties: tuple[str, ...]) -> tuple[tuple[str, int], ...]:
+    """Split duties into searchable clauses, each with the index of its duty.
+
+    급여 지급 및 전표 작성 names two fields of work.  Searching it as one phrase
+    lets the first field hide the second.
+    """
+
+    clauses: list[tuple[str, int]] = []
+    for index, duty in enumerate(duties):
+        if _is_ncs_matching_excluded_duty(duty):
+            continue
+        parts = _expand_compound_duty(duty)
+        if len(parts) == 1:
+            parts = _split_clauses(parts[0])
+        clauses.extend((part, index) for part in dict.fromkeys(parts) if part)
+    return tuple(clauses)
+
+
+def _split_clauses(value: str) -> tuple[str, ...]:
+    """Split at 및, commas and 와/과, keeping bare actions with their object."""
+
+    if re.search(r"[()]", value) or any(trigger in value for trigger in _SEMANTIC_SEARCH_EXPANSIONS):
+        return (value,)
+    starts = [0]
+    ends: list[int] = []
+    for match in _CLAUSE_SPLIT_RE.finditer(value):
+        word = value[: match.end()].split()[-1]
+        if _NOUN_ENDING_GWA_RE.search(word) and not _SEONG_ACTION_RE.search(word):
+            continue
+        if len(value[starts[-1] : match.start()].split()) == 1 and re.search(r"[와과]\s+$", match.group(0)):
+            continue  # 교환과 환불 처리 shares one action; 교환 alone would find heat exchangers.
+        ends.append(match.start())
+        starts.append(match.end())
+    ends.append(len(value))
+    if len(starts) > 1 and len(value[starts[-1] :].split()) == 1:
+        starts.pop()  # 채용 계획 수립과 공고: 공고 alone says nothing.
+        ends.pop(-2)
+    spans: list[tuple[int, int]] = []
+    for start, end in zip(starts, ends, strict=True):
+        if any(term not in _WEAK_TERMS for term in _query_terms(value[start:end])) or not spans:
+            spans.append((start, end))
+        else:
+            spans[-1] = (spans[-1][0], end)
+    if len(spans) > 1 and all(term in _WEAK_TERMS for term in _query_terms(value[slice(*spans[0])])):
+        spans[:2] = [(spans[0][0], spans[1][1])]
+    return tuple(value[start:end].strip() for start, end in spans)
+
+
+def _uncovered_duties(
+    duties: tuple[str, ...],
+    clauses: tuple[tuple[str, int], ...],
+    assignment: dict[tuple[str, str, str, str], tuple[int, ...]],
+) -> tuple[str, ...]:
+    """Name duties, or the part of a duty, that no selected subcategory explains."""
+
+    covered = {index for indexes in assignment.values() for index in indexes}
+    names: list[str] = []
+    for duty_index, duty in enumerate(duties):
+        if _is_ncs_matching_excluded_duty(duty):
+            continue
+        own = [index for index, (_, owner) in enumerate(clauses) if owner == duty_index]
+        missing = [clauses[index][0] for index in own if index not in covered]
+        names.extend([duty] if len(missing) == len(own) else missing)
+    return tuple(dict.fromkeys(names))
 
 
 def _expand_compound_duty(value: str) -> tuple[str, ...]:
@@ -760,189 +983,269 @@ def _stated_action_intent(value: str) -> str:
     return ""
 
 
-def _select_categories(
-    matches: dict[tuple[str, str, str, str], _CategoryMatch],
-    duties: tuple[str, ...],
-    title: str,
-) -> tuple[tuple[str, str, str, str], ...]:
-    if not matches:
-        return ()
-    primary_by_duty: list[tuple[int, tuple[str, str, str, str]]] = []
-    for duty_index, duty in enumerate(duties):
-        candidates = [key for key, value in matches.items() if duty_index in value.scores_by_duty]
-        if not candidates:
-            continue
-        domain_terms = _domain_terms(duty)
-        prefix_fit = {
-            key: max(
-                (
-                    _prefix_similarity(term, matches[key].candidate.sub_name or "")
-                    for term in domain_terms
-                ),
-                default=0.0,
-            )
-            for key in candidates
+def _duty_terms(
+    duty: str,
+    search_results: dict[str, list[ScopeCandidate]],
+    unit_matches: dict[str, _UnitMatch],
+    evidence_texts: dict[str, tuple[str, ...]],
+) -> tuple[_DutyTerm, ...]:
+    """Weigh each word of a duty by how few subcategories mention it."""
+
+    variants = _search_variants(duty)
+    bridged = bool(variants) and set(variants).issubset(_SEMANTIC_SEARCH_VALUES)
+    terms: list[_DutyTerm] = []
+    words = variants if bridged else _query_terms(re.sub(r"(?<=[가-힣]{2})하기\b", "", duty))
+    for word in words:
+        aliases = [word]
+        for source_term, replacements in _SEARCH_SYNONYMS.items():
+            if source_term in word:
+                aliases.extend(word.replace(source_term, value) for value in replacements)
+        found = frozenset(
+            candidate.unit_code for alias in aliases for candidate in search_results.get(alias, ())
+        ) | frozenset(
+            code
+            for code, texts in evidence_texts.items()
+            if any(alias in text for alias in aliases for text in texts)
+        )
+        term = _DutyTerm(tuple(aliases), not bridged and word in _WEAK_TERMS, 1.0, found)
+        spread = {
+            _category_key(match.candidate)
+            for match in unit_matches.values()
+            if term.hit(match.candidate) > 0
         }
-        strongest_prefix = max(prefix_fit.values(), default=0.0)
-        if strongest_prefix >= 0.4:
-            candidates = [
-                key
-                for key in candidates
-                if prefix_fit[key] >= 0.4
-            ]
-            intent_name_fit = {
-                key: _subcategory_intent_fit(duty, matches[key].candidate.sub_name or "")
-                for key in candidates
-            }
-            strongest_intent = max(intent_name_fit.values(), default=0.0)
-            if strongest_intent > 0:
-                candidates = [
-                    key for key in candidates if intent_name_fit[key] == strongest_intent
-                ]
-
-        def category_fit(key: tuple[str, str, str, str]) -> float:
-            match = matches[key]
-            domain_text = " ".join(domain_terms) or duty
-            action_text = " ".join(
-                term for term in _query_terms(duty) if term in _ACTION_TERMS
-            )
-            evidence_fit = max(
-                (
-                    _text_similarity(domain_text, evidence)
-                    for evidence in match.evidence_by_duty.get(duty_index, set())
-                ),
-                default=0.0,
-            )
-            classification = " ".join(
-                value or ""
-                for value in (
-                    match.candidate.classification_path,
-                    match.candidate.sub_name,
-                    match.candidate.duty_definition,
-                )
-            )
-            subcategory_fit = _text_similarity(domain_text, match.candidate.sub_name or "")
-            title_fit = _text_similarity(title, classification)
-            action_fit = _text_similarity(action_text, classification) if action_text else 0.0
-            intent_fit = _intent_alignment(duty, classification)
-            variant_coverage = len(match.variants_by_duty.get(duty_index, set()))
-            unit_coverage = len(match.units_by_duty.get(duty_index, set()))
-            return (
-                2.0 * subcategory_fit
-                + 2.0 * action_fit
-                + 2.5 * intent_fit
-                + title_fit
-                + 0.7 * evidence_fit
-                + 0.20 * variant_coverage
-                + 0.12 * min(unit_coverage, 6)
-                + 0.15 * match.duty_hits
-            )
-
-        primary_by_duty.append(
-            (
-                duty_index,
-                min(
-                candidates,
-                key=lambda key: (
-                    -category_fit(key),
-                    -matches[key].scores_by_duty[duty_index],
-                    -matches[key].duty_hits,
-                    -len(matches[key].units_by_duty.get(duty_index, set())),
-                    -matches[key].unit_hits,
-                    key,
-                ),
-                ),
-            )
-        )
-    if not primary_by_duty:
-        return ()
-
-    # Preserve specialized maintenance occupations (for example elevator and
-    # fire-safety work) before filling the remaining slot with the category
-    # that best consolidates the overall role. This prevents two related
-    # electrical duties from consuming separate slots and dropping fire work.
-    specialized_scores: dict[tuple[str, str, str, str], tuple[float, float, float]] = {}
-    for duty_index, duty in enumerate(duties):
-        candidates = [key for key, value in matches.items() if duty_index in value.scores_by_duty]
-        if not candidates:
+        if not spread and _CONJUGATED_RE.search(word):
             continue
-        domain_terms = _domain_terms(duty)
-        for key in candidates:
-            subcategory = matches[key].candidate.sub_name or ""
-            prefix_fit = max(
-                (_prefix_similarity(term, subcategory) for term in domain_terms),
-                default=0.0,
-            )
-            intent_fit = _subcategory_intent_fit(duty, subcategory)
-            # A weak two-character overlap such as 전기시설물→전기설비운영
-            # is a general-category signal, not a specialized asset match.
-            if prefix_fit < 0.5 or intent_fit <= 0:
+        weight = 1.0 / (1.0 + math.log2(max(1, len(spread))) / 2)
+        if not spread and not bridged and word == words[-1]:
+            # The closing word usually names the action, as in 숙소 물색.
+            weight = _UNKNOWN_ACTION_WEIGHT
+        terms.append(replace(term, weight=weight * (_WEAK_TERM_WEIGHT if term.weak else 1.0)))
+    return tuple(terms)
+
+
+def _unit_support(terms: tuple[_DutyTerm, ...], candidate: ScopeCandidate) -> float:
+    return sum(term.weight * term.hit(candidate) for term in terms)
+
+
+def _title_terms(title: str) -> tuple[str, ...]:
+    """Words of a job title that may name an NCS subcategory, as in 환경미화원."""
+
+    terms: list[str] = []
+    for token in _query_terms(re.sub(r"[()]", " ", title)):
+        stem = _ROLE_SUFFIX_RE.sub("", token)
+        if stem not in terms and stem not in _GENERIC_TITLE_TERMS:
+            terms.append(stem)
+    return tuple(terms[:_MAX_TITLE_TERMS])
+
+
+def _title_fit(title_terms: tuple[str, ...], items: list[ScopeCandidate]) -> float:
+    """How clearly the job title names this subcategory, from 0 to 1."""
+
+    first = items[0]
+    name = "".join((first.sub_name or "").split()).casefold()
+    definition = "".join(f"{first.small_name or ''}{first.duty_definition or ''}".split()).casefold()
+    units = ["".join(item.unit_name.split()).casefold() for item in items]
+    fit = 0.0
+    for term in title_terms:
+        if name == term or name in {f"{term}관리", f"{term}운영"}:
+            strength = 1.0
+        elif term in re.split(r"[·,/()]", name) or name.startswith(term):
+            strength = 0.9
+        elif term in name:
+            strength = 0.7
+        elif any(term in unit for unit in units):
+            strength = 0.5
+        elif term in definition:
+            strength = 0.4
+        else:
+            strength = 0.0
+        fit = max(fit, strength)
+    return fit
+
+
+def _titled_categories(
+    title_fit: dict[tuple[str, str, str, str], float],
+) -> frozenset[tuple[str, str, str, str]]:
+    """Subcategories that the job title names without ambiguity.
+
+    전기 begins the names of dozens of subcategories and points to none of them.
+    """
+
+    exact = frozenset(category for category, fit in title_fit.items() if fit >= 1.0)
+    named = frozenset(category for category, fit in title_fit.items() if fit >= _TITLE_CONFIRMED)
+    return exact or (named if len(named) == 1 else frozenset())
+
+
+def _category_fits(
+    duties: tuple[str, ...],
+    duty_terms: tuple[tuple[_DutyTerm, ...], ...],
+    unit_matches: dict[str, _UnitMatch],
+    title_terms: tuple[str, ...],
+) -> tuple[dict[tuple[str, str, str, str], _CategoryFit], ...]:
+    """Score every subcategory that a duty gives real evidence for."""
+
+    members: dict[tuple[str, str, str, str], list[ScopeCandidate]] = {}
+    for code in sorted(unit_matches):
+        candidate = unit_matches[code].candidate
+        category = _category_key(candidate)
+        if category is not None:
+            members.setdefault(category, []).append(candidate)
+    title_fit = {category: _title_fit(title_terms, items) for category, items in members.items()}
+    titled = _titled_categories(title_fit)
+
+    drafts: list[dict[tuple[str, str, str, str], _CategoryFit]] = []
+    for duty, terms in zip(duties, duty_terms, strict=True):
+        by_category: dict[tuple[str, str, str, str], _CategoryFit] = {}
+        strong_weight = sum(term.weight for term in terms if not term.weak)
+        for category, items in members.items():
+            hits = {
+                term.aliases[0]: max(term.hit(candidate) for candidate in items) for term in terms
+            }
+            matched = tuple(term.aliases[0] for term in terms if hits[term.aliases[0]] > 0)
+            strong = [term for term in terms if not term.weak and hits[term.aliases[0]] > 0]
+            confirmed = category in titled
+            # A confirmed title may stand in for telling words only when the duty has none.
+            if not matched or (not strong and (strong_weight or not confirmed)):
                 continue
-            score = (
-                prefix_fit,
-                intent_fit,
-                matches[key].scores_by_duty[duty_index],
+            coverage = (
+                sum(term.weight * min(1.0, hits[term.aliases[0]]) for term in strong) / strong_weight
+                if strong_weight
+                else 0.0
             )
-            previous = specialized_scores.get(key)
-            if previous is None or score > previous:
-                specialized_scores[key] = score
-
-    specialized = sorted(
-        specialized_scores,
-        key=lambda key: (
-            -specialized_scores[key][0],
-            -specialized_scores[key][1],
-            -specialized_scores[key][2],
-            key,
-        ),
-    )
-    reserved = specialized[: _MAX_SUBCATEGORIES - 1]
-
-    def overall_fit(key: tuple[str, str, str, str]) -> float:
-        match = matches[key]
-        classification = " ".join(
-            value or ""
-            for value in (
-                match.candidate.classification_path,
-                match.candidate.sub_name,
-                match.candidate.duty_definition,
+            together = max(
+                sum(not term.weak and term.hit(candidate) > 0 for term in terms) for candidate in items
             )
-        )
-        intent_fit = sum(
-            max(0.0, _intent_alignment(duty, classification))
-            for duty in duties
-        )
-        all_evidence = " ".join(
-            evidence
-            for values in match.evidence_by_duty.values()
-            for evidence in values
-        ).casefold()
-        distinct_domain_coverage = sum(
-            term in all_evidence
-            for term in dict.fromkeys(
-                term for duty in duties for term in _domain_terms(duty)
+            name_matched = any(hit >= _SUBCATEGORY_NAME_HIT for hit in hits.values())
+            named = any(
+                (hits[term.aliases[0]] >= _SUBCATEGORY_NAME_HIT and term.weight >= _TELLING_WEIGHT)
+                or (
+                    term.weight >= _UNIQUE_WEIGHT
+                    and (
+                        hits[term.aliases[0]] >= _UNIT_NAME_HIT
+                        or (hits[term.aliases[0]] >= _DEFINITION_HIT and name_matched)
+                    )
+                )
+                for term in strong
             )
-        )
-        return (
-            3.0 * _text_similarity(title, classification)
-            + 1.5 * match.duty_hits
-            + 0.25 * match.unit_hits
-            + 4.0 * distinct_domain_coverage
-            + intent_fit
-        )
+            # 소방시설 점검 is what the unit 소방시설점검 is about, even though 점검 alone says little.
+            unit_named = len(terms) >= 2 and any(
+                any(not term.weak and term.hit(candidate) >= _UNIT_NAME_HIT for term in terms)
+                and all(term.hit(candidate) > 0 for term in terms)
+                for candidate in items
+            )
+            best_unit = max(_unit_support(terms, candidate) for candidate in items)
+            spread = sum(term.weight * hits[term.aliases[0]] for term in terms)
+            name = items[0].sub_name or ""
+            # 점검·설계·시공 of the same equipment belong to different subcategories.
+            # Scaling keeps the evidence itself decisive: intent alone adds nothing.
+            intent = 1.0 + 0.3 * _intent_alignment(duty, f"{name} {items[0].duty_definition or ''}")
+            intent += 0.15 * _subcategory_intent_fit(duty, name)
+            by_category[category] = _CategoryFit(
+                (best_unit + 0.5 * spread) * max(0.1, intent) * (0.5 + 0.5 * coverage),
+                coverage,
+                matched,
+                together < 2 and not named and not unit_named,
+                last_resort=len(members) == 1
+                or any(hits[term.aliases[0]] >= _UNIT_NAME_HIT for term in strong),
+            )
+        drafts.append(by_category)
 
-    general_ranked = sorted(
-        (key for key in matches if key not in reserved),
-        key=lambda key: (-overall_fit(key), -matches[key].total_score, key),
-    )
-    general_selected: list[tuple[str, str, str, str]] = []
-    general_slots = _MAX_SUBCATEGORIES - len(reserved)
-    for key in general_ranked:
-        if key not in general_selected:
-            general_selected.append(key)
-        if len(general_selected) >= general_slots:
+    fits: list[dict[tuple[str, str, str, str], _CategoryFit]] = []
+    for index, by_category in enumerate(drafts):
+        scored: dict[tuple[str, str, str, str], _CategoryFit] = {}
+        for category, fit in by_category.items():
+            agreeing = sum(
+                category in other and other[category].coverage >= _MIN_DUTY_COVERAGE
+                for position, other in enumerate(drafts)
+                if position != index
+            )
+            confirmed = category in titled
+            if not confirmed and fit.coverage < _MIN_DUTY_COVERAGE:
+                continue
+            boost = 1.0 + _TITLE_BOOST * title_fit[category] + _COHERENCE_BOOST * agreeing / max(1, len(drafts) - 1)
+            scored[category] = replace(
+                fit,
+                score=fit.score * boost,
+                thin=fit.thin and not confirmed,
+                titled=confirmed,
+            )
+        fits.append(scored)
+    return tuple(fits)
+
+
+def _select_categories(
+    fits: tuple[dict[tuple[str, str, str, str], _CategoryFit], ...],
+    clause_weights: tuple[float, ...],
+    titled: frozenset[tuple[str, str, str, str]] = frozenset(),
+    *,
+    allow_thin: bool = False,
+) -> dict[tuple[str, str, str, str], tuple[int, ...]]:
+    """Pick the fewest subcategories that explain the duties, up to the limit.
+
+    A subcategory is added only while it explains a duty that nothing selected
+    so far explains.  Unused slots stay empty: an unrelated subcategory would
+    put knowledge and skills into the document that no duty asks for.
+    """
+
+    remaining = {index: by_category for index, by_category in enumerate(fits) if by_category}
+    selected: list[tuple[str, str, str, str]] = []
+    explained: list[int] = []
+    while remaining and len(selected) < _MAX_SUBCATEGORIES:
+        gains: dict[tuple[str, str, str, str], float] = {}
+        support: dict[tuple[str, str, str, str], int] = {}
+        for index, by_category in remaining.items():
+            best = max(fit.score for fit in by_category.values())
+            for category, fit in by_category.items():
+                relative = fit.score / best
+                if relative >= _SHARED_DUTY_FIT:
+                    gain = clause_weights[index] * relative**2 * (_TITLED_GAIN if category in titled else 1.0)
+                    gains[category] = gains.get(category, 0.0) + gain
+                    # Two duties that each match one word support each other.
+                    enough = not fit.thin or (allow_thin and fit.last_resort)
+                    support[category] = support.get(category, 0) + (2 if enough else 1)
+        gains = {category: gain for category, gain in gains.items() if support[category] >= 2}
+        if not gains:
             break
-    return tuple(general_selected + reserved)
+        total = {
+            category: sum(by_category[category].score for by_category in fits if category in by_category)
+            for category in gains
+        }
+        chosen = min(
+            gains,
+            key=lambda category: (-round(gains[category], 6), -round(total[category], 6), category),
+        )
+        covered = tuple(
+            index
+            for index, by_category in remaining.items()
+            if chosen in by_category
+            and by_category[chosen].score
+            >= _SHARED_DUTY_FIT * max(fit.score for fit in by_category.values())
+        )
+        selected.append(chosen)
+        explained.extend(covered)
+        for index in covered:
+            del remaining[index]
+
+    # Give each duty to the selected subcategory that explains it best, which
+    # may be one picked after the duty was already explained.
+    owned: dict[tuple[str, str, str, str], tuple[int, ...]] = {}
+    for index in sorted(explained):
+        owner = min(
+            (category for category in selected if category in fits[index]),
+            key=lambda category: (-round(fits[index][category].score, 6), category),
+        )
+        owned[owner] = (*owned.get(owner, ()), index)
+    order = sorted(owned, key=lambda category: (-len(owned[category]), owned[category][0]))
+    return {category: owned[category] for category in order}
+
+
+def _quoted(values: tuple[str, ...], limit: int = 5) -> str:
+    text = "'" + "', '".join(_shorten(value) for value in values[:limit]) + "'"
+    return f"{text} 외 {len(values) - limit}건" if len(values) > limit else text
+
+
+def _shorten(value: str, limit: int = 40) -> str:
+    return value if len(value) <= limit else value[: limit - 1].rstrip() + "…"
 
 
 def _category_unit_budgets(category_count: int) -> tuple[int, ...]:
@@ -998,7 +1301,10 @@ def _search_variants(value: str) -> tuple[str, ...]:
         # with generic fragments such as "사건 조사" or "교육 운영" can rank
         # unrelated occupations (for example aviation accident investigation).
         return tuple(variants[:_MAX_SEARCH_VARIANTS_PER_DUTY])
-    domain_terms = [term for term in terms if term not in _ACTION_TERMS]
+    # Words that fit any job (작성, 지원) are searched only next to a telling word.
+    domain_terms = [term for term in terms if term not in _WEAK_TERMS] or [
+        term for term in terms if term not in _ACTION_TERMS
+    ]
     # A noun/action pair is more precise when the MCP full sentence search is
     # too restrictive (for example, "소방시설 자체점검").
     if domain_terms:
@@ -1041,6 +1347,8 @@ def _domain_terms(value: str) -> tuple[str, ...]:
 
 def _strip_particle(value: str) -> str:
     token = value
+    if _NOUN_ENDING_RE.search(token) and not _SEONG_ACTION_RE.search(token):
+        return token
     for suffix in _PARTICLE_SUFFIXES:
         if token.endswith(suffix) and len(token) - len(suffix) >= 2:
             return token[: -len(suffix)]
@@ -1071,19 +1379,6 @@ def _character_ngrams(value: str) -> set[str]:
     if len(normalized) < 2:
         return {normalized} if normalized else set()
     return {normalized[index : index + 2] for index in range(len(normalized) - 1)}
-
-
-def _prefix_similarity(left: str, right: str) -> float:
-    normalized_left = "".join(re.findall(r"[0-9A-Za-z가-힣]+", left.casefold()))
-    normalized_right = "".join(re.findall(r"[0-9A-Za-z가-힣]+", right.casefold()))
-    common = 0
-    for left_character, right_character in zip(normalized_left, normalized_right):
-        if left_character != right_character:
-            break
-        common += 1
-    if common < 2 or not normalized_left:
-        return 0.0
-    return common / len(normalized_left)
 
 
 def _intent_alignment(duty: str, classification: str) -> float:
@@ -1126,10 +1421,8 @@ async def _search_many(
     queries: tuple[str, ...],
     limit: int,
 ) -> dict[str, list[ScopeCandidate]]:
-    results: dict[str, list[ScopeCandidate]] = {}
-    for query in queries:
-        results[query] = await source.search_scope_candidates(query, limit)
-    return results
+    found = await call_in_order(queries, lambda query: source.search_scope_candidates(query, limit))
+    return dict(zip(queries, found, strict=True))
 
 
 __all__ = [

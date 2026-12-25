@@ -204,8 +204,17 @@ function sanitizeRebuiltBlocks(blocks, mappedValues) {
   return blocks
 }
 
+// blocksToMarkdown escapes ~ * _ and backticks itself. A backslash, a [글](주소)
+// pair and a literal <br> would still be taken as Markdown and disappear.
+function keepLiteral(value) {
+  return value.replace(/\\/g, "\\\\").replace(/\]\(/g, "\\](").replace(/(<br\s*\/?)>/gi, "$1\\>")
+}
+
 async function rebuildParsedTemplate(kordoc, parsed, mappedValues, maxOutputBytes, capability) {
-  const fill = kordoc.fillFormFields(parsed.blocks, mappedValues)
+  const literalValues = Object.fromEntries(
+    Object.entries(mappedValues).map(([label, value]) => [label, keepLiteral(value)]),
+  )
+  const fill = kordoc.fillFormFields(parsed.blocks, literalValues)
   const fillUnmatched = Array.isArray(fill?.unmatched)
     ? fill.unmatched.map((item) => safeString(item, 100)).filter(Boolean)
     : Object.keys(mappedValues)
