@@ -217,6 +217,15 @@ class _UnitMatch:
     support: float = 0.0
 
 
+def _candidate_fields(candidate: ScopeCandidate) -> tuple[tuple[str, float], ...]:
+    fields = (
+        (candidate.sub_name, _SUBCATEGORY_NAME_HIT),
+        (candidate.unit_name, _UNIT_NAME_HIT),
+        (f"{candidate.unit_definition or ''} {candidate.duty_definition or ''}", _DEFINITION_HIT),
+    )
+    return tuple(("".join((text or "").split()).casefold(), strength) for text, strength in fields)
+
+
 @dataclass(frozen=True, slots=True)
 class _DutyTerm:
     """A word from a duty, how it was searched, and how much it tells."""
@@ -226,16 +235,22 @@ class _DutyTerm:
     weight: float
     found_units: frozenset[str]
 
-    def hit(self, candidate: ScopeCandidate) -> float:
-        fields = (
-            (candidate.sub_name, _SUBCATEGORY_NAME_HIT),
-            (candidate.unit_name, _UNIT_NAME_HIT),
-            (f"{candidate.unit_definition or ''} {candidate.duty_definition or ''}", _DEFINITION_HIT),
-        )
-        for text, strength in fields:
-            compact = "".join((text or "").split()).casefold()
-            if any(alias in compact for alias in self.aliases):
-                return strength
+    def hit(
+        self,
+        candidate: ScopeCandidate,
+        fields: tuple[tuple[str, float], ...] | None = None,
+    ) -> float:
+        if fields is None:
+            fields = _candidate_fields(candidate)
+        if len(self.aliases) == 1:
+            alias = self.aliases[0]
+            for compact, strength in fields:
+                if alias in compact:
+                    return strength
+        else:
+            for compact, strength in fields:
+                if any(alias in compact for alias in self.aliases):
+                    return strength
         return _SEARCH_ONLY_HIT if candidate.unit_code in self.found_units else 0.0
 
 
@@ -413,11 +428,16 @@ async def plan_automatic_scope(
         for code, texts in matched_texts.items()
         if texts
     }
+    compact_units = {
+        code: _candidate_fields(match.candidate) for code, match in unit_matches.items()
+    }
     duty_terms_by_query = tuple(
-        _duty_terms(query, search_results, unit_matches, evidence_texts) for query in queries
+        _duty_terms(query, search_results, unit_matches, evidence_texts, compact_units)
+        for query in queries
     )
     fits = _category_fits(queries, duty_terms_by_query, unit_matches, title_terms)
-    clause_weights = tuple(1.0 / owners.count(owner) for owner in owners)
+    clause_counts = Counter(owners)
+    clause_weights = tuple(1.0 / clause_counts[owner] for owner in owners)
     titled = frozenset(key for by_category in fits for key, fit in by_category.items() if fit.titled)
     # One common word is not evidence. When there is nothing else, a word in the name of
     # a unit may still stand, and the note below asks the person to check it.
@@ -988,6 +1008,7 @@ def _duty_terms(
     search_results: dict[str, list[ScopeCandidate]],
     unit_matches: dict[str, _UnitMatch],
     evidence_texts: dict[str, tuple[str, ...]],
+    compact_units: dict[str, tuple[tuple[str, float], ...]] | None = None,
 ) -> tuple[_DutyTerm, ...]:
     """Weigh each word of a duty by how few subcategories mention it."""
 
@@ -1010,8 +1031,8 @@ def _duty_terms(
         term = _DutyTerm(tuple(aliases), not bridged and word in _WEAK_TERMS, 1.0, found)
         spread = {
             _category_key(match.candidate)
-            for match in unit_matches.values()
-            if term.hit(match.candidate) > 0
+            for code, match in unit_matches.items()
+            if term.hit(match.candidate, compact_units[code] if compact_units is not None else None) > 0
         }
         if not spread and _CONJUGATED_RE.search(word):
             continue
@@ -1024,7 +1045,8 @@ def _duty_terms(
 
 
 def _unit_support(terms: tuple[_DutyTerm, ...], candidate: ScopeCandidate) -> float:
-    return sum(term.weight * term.hit(candidate) for term in terms)
+    fields = _candidate_fields(candidate)
+    return sum(term.weight * term.hit(candidate, fields) for term in terms)
 
 
 def _title_terms(title: str) -> tuple[str, ...]:
@@ -1092,14 +1114,25 @@ def _category_fits(
             members.setdefault(category, []).append(candidate)
     title_fit = {category: _title_fit(title_terms, items) for category, items in members.items()}
     titled = _titled_categories(title_fit)
+    fields = {
+        category: [(item, _candidate_fields(item)) for item in items]
+        for category, items in members.items()
+    }
 
     drafts: list[dict[tuple[str, str, str, str], _CategoryFit]] = []
     for duty, terms in zip(duties, duty_terms, strict=True):
         by_category: dict[tuple[str, str, str, str], _CategoryFit] = {}
         strong_weight = sum(term.weight for term in terms if not term.weak)
         for category, items in members.items():
+            # Coverage, co-occurrence and unit support use the same evidence.
+            # Keep these scores only for the current duty and subcategory.
+            scores = [
+                tuple(term.hit(item, compact) for term in terms)
+                for item, compact in fields[category]
+            ]
             hits = {
-                term.aliases[0]: max(term.hit(candidate) for candidate in items) for term in terms
+                term.aliases[0]: max(row[index] for row in scores)
+                for index, term in enumerate(terms)
             }
             matched = tuple(term.aliases[0] for term in terms if hits[term.aliases[0]] > 0)
             strong = [term for term in terms if not term.weak and hits[term.aliases[0]] > 0]
@@ -1113,7 +1146,8 @@ def _category_fits(
                 else 0.0
             )
             together = max(
-                sum(not term.weak and term.hit(candidate) > 0 for term in terms) for candidate in items
+                sum(not term.weak and hit > 0 for term, hit in zip(terms, row, strict=True))
+                for row in scores
             )
             name_matched = any(hit >= _SUBCATEGORY_NAME_HIT for hit in hits.values())
             named = any(
@@ -1129,11 +1163,14 @@ def _category_fits(
             )
             # 소방시설 점검 is what the unit 소방시설점검 is about, even though 점검 alone says little.
             unit_named = len(terms) >= 2 and any(
-                any(not term.weak and term.hit(candidate) >= _UNIT_NAME_HIT for term in terms)
-                and all(term.hit(candidate) > 0 for term in terms)
-                for candidate in items
+                any(not term.weak and hit >= _UNIT_NAME_HIT for term, hit in zip(terms, row, strict=True))
+                and all(hit > 0 for hit in row)
+                for row in scores
             )
-            best_unit = max(_unit_support(terms, candidate) for candidate in items)
+            best_unit = max(
+                sum(term.weight * hit for term, hit in zip(terms, row, strict=True))
+                for row in scores
+            )
             spread = sum(term.weight * hits[term.aliases[0]] for term in terms)
             name = items[0].sub_name or ""
             # 점검·설계·시공 of the same equipment belong to different subcategories.
@@ -1151,14 +1188,16 @@ def _category_fits(
         drafts.append(by_category)
 
     fits: list[dict[tuple[str, str, str, str], _CategoryFit]] = []
-    for index, by_category in enumerate(drafts):
+    supporting_duties = Counter(
+        category
+        for by_category in drafts
+        for category, fit in by_category.items()
+        if fit.coverage >= _MIN_DUTY_COVERAGE
+    )
+    for by_category in drafts:
         scored: dict[tuple[str, str, str, str], _CategoryFit] = {}
         for category, fit in by_category.items():
-            agreeing = sum(
-                category in other and other[category].coverage >= _MIN_DUTY_COVERAGE
-                for position, other in enumerate(drafts)
-                if position != index
-            )
+            agreeing = supporting_duties[category] - int(fit.coverage >= _MIN_DUTY_COVERAGE)
             confirmed = category in titled
             if not confirmed and fit.coverage < _MIN_DUTY_COVERAGE:
                 continue
